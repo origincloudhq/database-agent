@@ -148,7 +148,7 @@ fn the_start_up_check_uploads_to_the_backup_location() {
 #[ignore = "needs Docker, the built image and the internet"]
 fn wal_g_reaches_a_publicly_trusted_tls_endpoint() {
     let (c, line) = backup_check(
-        r#"{"backup":{"location":"s3://origin-database-agent-tls-check/ci","environment":{"AWS_REGION":"us-east-1","AWS_ACCESS_KEY_ID":"no-such-key-id","AWS_SECRET_ACCESS_KEY":"no-such-secret-key"}}}}"#,
+        r#"{"backup":{"location":"s3://origin-database-agent-tls-check/ci","environment":{"AWS_REGION":"us-east-1","AWS_ACCESS_KEY_ID":"no-such-key-id","AWS_SECRET_ACCESS_KEY":"no-such-secret-key"}}}"#,
     );
     assert!(
         ["403", "InvalidAccessKeyId", "AccessDenied"]
