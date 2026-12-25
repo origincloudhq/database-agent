@@ -1,0 +1,93 @@
+# Checks every pull request and every push to main: the code is formatted and
+# lint-free, the tests pass, the binary and the images are reproducible, and the
+# images pass their tests against the real engine. Actions are pinned by commit SHA.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  # images.yml runs all of it before it publishes.
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  # The workflow's name too: called by images.yml, its runs are not cancelled by CI's.
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # rustup installs the toolchain rust-toolchain.toml names.
+      - name: Rust
+        run: rustup toolchain install
+
+      - name: Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Formatting
+        run: cargo fmt --all --check
+
+      - name: Lints
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      # The tests that need no engine; the ones that do are in `images`.
+      - name: Tests
+        run: cargo test --locked
+
+      - name: Shell scripts
+        run: shellcheck release/*.sh
+
+      - name: Reproducible binary
+        run: release/check-reproducible.sh
+
+  # Each image is built, tested against the real engine in a container of it,
+  # and built a second time: the two must have the same digest.
+  images:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        major: [18, 19]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rust
+        run: rustup toolchain install
+
+      - name: Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build the image
+        run: release/build-image.sh "${{ matrix.major }}" load
+
+      # The first initialization killed at each of its steps, a stop with an open
+      # connection, and a log that holds no password hash (tests/engine.rs); the
+      # extension allowlist, the layers and WAL-G (tests/image.rs).
+      - name: Test the image against the real engine
+        env:
+          ORIGIN_DB_TEST_IMAGE: origin-database-agent-postgresql:${{ matrix.major }}
+          # The volumes on a tmpfs: the runner's disk makes initdb slow.
+          ORIGIN_DB_TEST_VOLUME_DIR: /dev/shm/origin-db-test
+        run: |
+          mkdir -p "$ORIGIN_DB_TEST_VOLUME_DIR"
+          cargo test --locked --test engine --test image -- --ignored --test-threads=2 --nocapture
+
+      - name: The image is reproducible
+        run: release/check-image-reproducible.sh "${{ matrix.major }}"

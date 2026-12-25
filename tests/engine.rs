@@ -1,0 +1,703 @@
+//! The agent against the real engine. Needs Docker and an image:
+//! `ORIGIN_DB_TEST_IMAGE=<image> cargo test --test engine -- --ignored`.
+//! See tests/common/mod.rs.
+
+mod common;
+
+use common::*;
+use serde_json::Value;
+
+fn status(c: &Container) -> Value {
+    let out = c.agent(&["status"], None);
+    assert!(out.ok, "status failed: {}", out.stderr);
+    serde_json::from_str(&out.stdout).unwrap()
+}
+
+fn started() -> Container {
+    let c = Container::run(&Options {
+        config: &config_with(HASH_A, r#"{"max_connections":150}"#),
+        env: &[],
+    });
+    c.wait_runs(1);
+    c
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn initializes_starts_and_reports_status() {
+    let c = started();
+    let s = status(&c);
+    assert_eq!(s["state"], "running");
+    assert_eq!(s["role"], "primary");
+    assert_eq!(s["in_sync"], true);
+    assert!(
+        s["version"]
+            .as_str()
+            .unwrap()
+            .starts_with(&major().to_string()),
+        "{s}"
+    );
+    assert!(!s["version"].as_str().unwrap().contains(' '), "{s}");
+    assert!(s["log_position"].as_str().unwrap().contains('/'));
+
+    // The agent's defaults, the customer's parameters over them, and the limit of the container OS.
+    let show = |what: &str| {
+        c.superuser_sql(&format!("SHOW {what}"))
+            .stdout
+            .trim()
+            .to_owned()
+    };
+    assert_eq!(show("max_connections"), "150");
+    assert_eq!(show("dynamic_shared_memory_type"), "mmap");
+    assert_eq!(show("shared_preload_libraries"), "pg_stat_statements");
+    assert!(!show("shared_buffers").is_empty());
+
+    // The agent is not the superuser's way in for the customer, and it does not run as root.
+    let status = docker(&["exec", &c.name, "cat", "/proc/1/status"]);
+    assert!(
+        status.stdout.contains("\nUid:\t999\t999\t999\t999\n"),
+        "the agent runs as the service user: {}",
+        status.stdout
+    );
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn the_admin_is_no_superuser_and_the_superuser_is_local_only() {
+    let c = started();
+
+    let me = c.admin_sql(PASSWORD_A, "SELECT rolsuper, rolcreaterole, rolcreatedb, rolreplication FROM pg_roles WHERE rolname = current_user");
+    assert!(me.ok, "{}", me.stderr);
+    assert_eq!(me.stdout.trim(), "f|t|t|f");
+
+    // What the admin may do: roles, logical databases, statistics.
+    let work = c.admin_sql(PASSWORD_A, "CREATE ROLE app LOGIN PASSWORD 'x'");
+    assert!(work.ok, "{}", work.stderr);
+    let db = c.admin_sql(PASSWORD_A, "CREATE DATABASE appdb");
+    assert!(db.ok, "{}", db.stderr);
+    let stats = c.admin_sql(PASSWORD_A, "SELECT count(*) >= 0 FROM pg_stat_statements");
+    assert!(stats.ok, "{}", stats.stderr);
+    // And what it may not.
+    let denied = c.admin_sql(PASSWORD_A, "ALTER SYSTEM SET max_connections = 5");
+    assert!(!denied.ok);
+    let denied = c.admin_sql(PASSWORD_A, "CREATE ROLE evil SUPERUSER");
+    assert!(!denied.ok);
+    // Every new database has pg_stat_statements: the agent made it in template1.
+    let ext = c.sql_as(
+        "app",
+        "x",
+        "appdb",
+        "SELECT extname FROM pg_extension WHERE extname = 'pg_stat_statements'",
+    );
+    assert!(ext.ok, "{}", ext.stderr);
+    assert_eq!(ext.stdout.trim(), "pg_stat_statements");
+
+    // A wrong password, and the superuser over the network, are refused.
+    assert!(!c.admin_sql("wrong", "SELECT 1").ok);
+    assert!(!c.sql_as("postgres", "anything", "postgres", "SELECT 1").ok);
+    // The superuser over the local socket: the agent's own way.
+    assert!(c.superuser_sql("SELECT 1").ok);
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn parameters_are_reloaded_or_wait_for_a_restart_and_say_which() {
+    let c = started();
+
+    let out = c.agent(
+        &["apply-parameters", "-"],
+        Some(r#"{"max_connections":150,"work_mem":"8MB","log_min_messages":"warning"}"#),
+    );
+    assert!(out.ok, "{}", out.stderr);
+    let outcome: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(
+        outcome["reloaded"],
+        serde_json::json!(["log_min_messages", "work_mem"])
+    );
+    assert_eq!(outcome["restart_required"], serde_json::json!([]));
+
+    let out = c.agent(
+        &["apply-parameters", "-"],
+        Some(r#"{"max_connections":200,"work_mem":"8MB","log_min_messages":"warning"}"#),
+    );
+    assert!(out.ok, "{}", out.stderr);
+    let outcome: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(
+        outcome["restart_required"],
+        serde_json::json!(["max_connections"])
+    );
+    assert_eq!(outcome["reloaded"], serde_json::json!([]));
+
+    // The change is there when asked, and the running engine did not take it.
+    let s = status(&c);
+    assert_eq!(s["pending_restart"], serde_json::json!(["max_connections"]));
+    assert_eq!(c.superuser_sql("SHOW max_connections").stdout.trim(), "150");
+    assert_eq!(c.superuser_sql("SHOW work_mem").stdout.trim(), "8MB");
+
+    // A value or a name the engine refuses, and one that is the agent's: nothing changes.
+    for bad in [
+        r#"{"work_mem":"zzz"}"#,
+        r#"{"no_such_parameter":"1"}"#,
+        r#"{"listen_addresses":"127.0.0.1"}"#,
+        r#"{"shared_preload_libraries":""}"#,
+        r#"{"session_preload_libraries":"nope"}"#,
+        r#"{"local_preload_libraries":"nope"}"#,
+        r#"{"dynamic_library_path":"/tmp"}"#,
+    ] {
+        let out = c.agent(&["apply-parameters", "-"], Some(bad));
+        assert!(!out.ok, "{bad} was accepted");
+    }
+    assert_eq!(c.superuser_sql("SHOW work_mem").stdout.trim(), "8MB");
+    let out = c.agent(
+        &["apply-parameters", "-"],
+        Some(r#"{"max_connections":200,"work_mem":"8MB","log_min_messages":"warning"}"#),
+    );
+    assert!(
+        out.ok,
+        "a refused change left the configuration broken: {}",
+        out.stderr
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&out.stdout).unwrap()["restart_required"],
+        serde_json::json!([])
+    );
+
+    // The restart takes it up: the agent's configuration file is what starts with it.
+    c.stop();
+    c.start();
+    c.wait_runs(2);
+    // The configuration file says 150 again at the start, and replaces the parameters.
+    assert_eq!(c.superuser_sql("SHOW max_connections").stdout.trim(), "150");
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn sighup_reads_the_configuration_again() {
+    let c = started();
+    let cfg = config_with(HASH_A, r#"{"max_connections":150,"work_mem":"7MB"}"#);
+    // The file is mounted read-only from the host; the test changes it there.
+    std::fs::write(c.config_path(), cfg).unwrap();
+    assert!(docker(&["kill", "-s", "HUP", &c.name]).ok);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while c.superuser_sql("SHOW work_mem").stdout.trim() != "7MB" {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the reload did not happen: {}",
+            c.logs()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn a_kill_at_any_step_of_the_first_initialization_is_made_good_by_the_next_start() {
+    for step in STEPS {
+        let c = Container::run(&Options {
+            config: &config_with(HASH_A, "{}"),
+            env: &[("ORIGIN_DB_AGENT_PAUSE_AT", step)],
+        });
+        c.wait_step(step);
+        c.kill();
+        let identity_before = c.system_identifier();
+        recover_and_check(&c, step, identity_before);
+    }
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn a_kill_in_the_middle_of_a_step_is_made_good_too() {
+    // initdb is running; the engine is starting.
+    for (step, wait_ms) in [
+        ("initdb", 150u64),
+        ("configure", 0),
+        ("start", 300),
+        ("ready", 20),
+    ] {
+        let c = Container::run(&Options {
+            config: &config_with(HASH_A, "{}"),
+            env: &[("ORIGIN_DB_AGENT_PAUSE_AT", "never")],
+        });
+        // Not paused: the log tells where the agent is, and the kill follows at once.
+        let needle = format!("step={step}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(240);
+        while !c.logs().contains(&needle) {
+            assert!(
+                std::time::Instant::now() < deadline && c.running(),
+                "{}",
+                c.logs()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+        c.kill();
+        let identity_before = c.system_identifier();
+        recover_and_check(&c, step, identity_before);
+    }
+}
+
+/// Starts the killed container again with no pause: it must finish the initialization, and keep a cluster that was complete.
+fn recover_and_check(c: &Container, killed_at: &str, identity_before: Option<String>) {
+    // The pause is the container's environment: remove it by starting a replacement on the same volume.
+    let unpaused = c.restart_without_pause();
+    unpaused.wait_runs(1);
+    let out = unpaused.admin_sql(PASSWORD_A, "SELECT current_user");
+    assert!(
+        out.ok && out.stdout.trim() == "admin",
+        "after a kill at {killed_at}: {}\n{}",
+        out.stderr,
+        unpaused.logs()
+    );
+    assert!(unpaused.agent(&["status"], None).ok);
+
+    let identity_after = unpaused.system_identifier_while_running();
+    if let Some(before) = identity_before {
+        assert_eq!(
+            Some(before),
+            identity_after,
+            "a cluster that existed was initialized again after a kill at {killed_at}"
+        );
+    }
+    let log = unpaused.logs();
+    assert!(
+        !log.contains("PANIC") && !log.contains("FATAL:  data directory"),
+        "after a kill at {killed_at}:\n{log}"
+    );
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn existing_data_is_never_initialized_over() {
+    let c = started();
+    // The admin owns the databases it creates, and so their public schema.
+    assert!(c.admin_sql(PASSWORD_A, "CREATE DATABASE keepdb").ok);
+    let sql = c.sql_as(
+        "admin",
+        PASSWORD_A,
+        "keepdb",
+        "CREATE TABLE keep (v int); INSERT INTO keep VALUES (42)",
+    );
+    assert!(sql.ok, "{}", sql.stderr);
+    c.stop();
+    let identity = c.system_identifier().expect("the cluster is on the volume");
+
+    c.start();
+    c.wait_runs(2);
+    let rows = c.sql_as("admin", PASSWORD_A, "keepdb", "SELECT v FROM keep");
+    assert_eq!(rows.stdout.trim(), "42", "{}", c.logs());
+    c.stop();
+    assert_eq!(c.system_identifier(), Some(identity));
+    assert!(
+        c.logs()
+            .contains("the cluster exists: it is not initialized again")
+    );
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn a_stop_with_an_open_idle_connection_is_fast_and_clean() {
+    let c = started();
+    // A session that stays open and idle: psql waits for input on its stdin.
+    let mut idle = std::process::Command::new("docker")
+        .args([
+            "exec",
+            "-i",
+            "-e",
+            &format!("PGPASSWORD={PASSWORD_A}"),
+            &c.name,
+            &format!("/usr/lib/postgresql/{}/bin/psql", major()),
+            "-h",
+            "127.0.0.1",
+            "-U",
+            "admin",
+            "-d",
+            "postgres",
+            "-X",
+            "-q",
+            "-A",
+            "-t",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    idle.stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"SELECT 1;\n")
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let n = c.superuser_sql(
+            "SELECT count(*) FROM pg_stat_activity WHERE usename = 'admin' AND state = 'idle'",
+        );
+        if n.stdout.trim() == "1" {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the idle session did not appear"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+
+    let took = c.stop();
+    let _ = idle.kill();
+    let _ = idle.wait();
+    assert!(
+        took.as_secs() < 20,
+        "the stop took {took:?}; the container OS allows 30 seconds"
+    );
+    assert_eq!(c.exit_code(), 0, "{}", c.logs());
+    let log = c.logs();
+    assert!(
+        log.contains("step=checkpoint") && log.contains("step=shutdown"),
+        "{log}"
+    );
+    assert!(log.contains("received fast shutdown request"), "{log}");
+
+    // Nothing was left to recover: the next start is not a crash recovery.
+    c.start();
+    c.wait_runs(2);
+    let log = c.logs();
+    assert!(
+        !log.contains("not properly shut down") && !log.contains("automatic recovery in progress"),
+        "{log}"
+    );
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn an_unplanned_stop_is_a_crash_recovery_and_the_agent_exits_non_zero() {
+    let c = started();
+    let pid = c.superuser_sql("SELECT pg_postmaster_start_time() IS NOT NULL; SELECT split_part(pg_read_file('postmaster.pid'), E'\\n', 1)");
+    let pid = pid.stdout.lines().last().unwrap().trim().to_owned();
+    assert!(docker(&["exec", &c.name, "sh", "-c", &format!("kill -9 {pid}")]).ok);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while c.running() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the agent kept running without an engine"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    assert_ne!(c.exit_code(), 0);
+    c.start();
+    c.wait_runs(2);
+    assert!(c.admin_sql(PASSWORD_A, "SELECT 1").ok);
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn no_log_line_and_no_statistics_view_holds_the_password_hash() {
+    // The most talkative settings the customer can ask for.
+    let params = r#"{"log_statement":"all","log_min_duration_statement":0,"log_min_messages":"debug1","pg_stat_statements.track":"all","track_activities":true,"log_transaction_sample_rate":1,"debug_print_parse":true,"debug_print_rewritten":true,"debug_print_plan":true}"#;
+    let c = Container::run(&Options {
+        config: &config_with(HASH_A, params),
+        env: &[],
+    });
+    c.wait_runs(1);
+
+    // A second hash, set while the engine runs, and a refused one.
+    let out = c.agent(&["set-admin-hash"], Some(HASH_B));
+    assert!(out.ok, "{}", out.stderr);
+    assert!(
+        c.admin_sql(PASSWORD_B, "SELECT 1").ok,
+        "the new hash does not let its password in"
+    );
+    assert!(!c.admin_sql(PASSWORD_A, "SELECT 1").ok);
+    let bad = c.agent(
+        &["set-admin-hash"],
+        Some("SCRAM-SHA-256$4096:EBESExQVFhcYGRobHB0eHw==$short:short"),
+    );
+    assert!(!bad.ok);
+    let plain = c.agent(&["set-admin-hash"], Some(PASSWORD_A));
+    assert!(!plain.ok);
+    // The agent keeps its start-up hash in the configuration file; a reload would put it back, so the test stops here.
+
+    let mut secrets = vec![PASSWORD_A.to_owned(), PASSWORD_B.to_owned()];
+    for hash in [HASH_A, HASH_B] {
+        secrets.push(hash.to_owned());
+        // The parts of the verifier: salt, stored key, server key.
+        let (_, rest) = hash.split_once(':').unwrap();
+        let (salt, keys) = rest.split_once('$').unwrap();
+        let (stored, server) = keys.split_once(':').unwrap();
+        secrets.extend([salt.to_owned(), stored.to_owned(), server.to_owned()]);
+    }
+
+    let log = c.logs()
+        + &bad.stderr
+        + &bad.stdout
+        + &plain.stderr
+        + &plain.stdout
+        + &out.stderr
+        + &out.stdout;
+    for secret in &secrets {
+        assert!(
+            !log.contains(secret.as_str()),
+            "a log line holds {secret:?}:\n{log}"
+        );
+    }
+    // The statements were logged at all: the check above looked at a log that talks.
+    assert!(
+        log.contains("statement:"),
+        "the test's own statements were not logged"
+    );
+
+    // The statistics views, which the admin reads, do not hold them either.
+    let views = c.admin_sql(PASSWORD_B, "SELECT coalesce(string_agg(query, E'\\n'), '') FROM pg_stat_statements; SELECT coalesce(string_agg(query, E'\\n'), '') FROM pg_stat_activity");
+    assert!(views.ok, "{}", views.stderr);
+    for secret in &secrets {
+        assert!(
+            !views.stdout.contains(secret.as_str()),
+            "a statistics view holds {secret:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn the_customers_settings_do_not_stop_the_agents_own_work() {
+    // Set from the first start on, when the agent creates the extensions and the admin.
+    let params = r#"{"default_transaction_read_only":true,"search_path":"nope"}"#;
+    let c = Container::run(&Options {
+        config: &config_with(HASH_A, params),
+        env: &[],
+    });
+    c.wait_runs(1);
+    c.stop();
+    c.start();
+    c.wait_runs(2);
+    let out = c.agent(&["set-admin-hash"], Some(HASH_B));
+    assert!(out.ok, "{}", out.stderr);
+    assert!(c.admin_sql(PASSWORD_B, "SELECT 1").ok, "{}", c.logs());
+    assert!(c.agent(&["status"], None).ok);
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn a_reload_takes_the_admins_name_from_the_configuration() {
+    // Started without an admin: the name comes with the reload.
+    let c = Container::run(&Options {
+        config: "{}",
+        env: &[],
+    });
+    c.wait_runs(1);
+    for user in ["app_owner", "other_owner"] {
+        let config = format!(r#"{{"admin":{{"user":"{user}","password_hash":"{HASH_A}"}}}}"#);
+        std::fs::write(c.config_path(), config).unwrap();
+        assert!(docker(&["kill", "-s", "HUP", &c.name]).ok);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !c.sql_as(user, PASSWORD_A, "postgres", "SELECT 1").ok {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{user} cannot log in: {}",
+                c.logs()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn a_volume_with_another_majors_cluster_gets_no_new_one() {
+    let c = started();
+    c.stop();
+    let (own, other) = (major(), major() - 1);
+    let moved = docker(&[
+        "run",
+        "--rm",
+        "--user",
+        "999",
+        "--entrypoint",
+        "mv",
+        "--volumes-from",
+        &c.name,
+        &image(),
+        &format!("/var/lib/postgresql/{own}"),
+        &format!("/var/lib/postgresql/{other}"),
+    ]);
+    assert!(moved.ok, "{}", moved.stderr);
+
+    c.start();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while c.running() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the agent runs: {}",
+            c.logs()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    assert_ne!(c.exit_code(), 0);
+    let log = c.logs();
+    assert!(
+        log.contains(&format!(
+            "a cluster of version {other}, this image runs {own}"
+        )),
+        "{log}"
+    );
+    assert_eq!(
+        c.system_identifier(),
+        None,
+        "a cluster was made next to the other"
+    );
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn what_would_keep_the_engine_from_starting_is_refused() {
+    let config = |parameters: &str| {
+        format!(
+            r#"{{"instance":{{"memory_mib":1024}},"admin":{{"password_hash":"{HASH_A}"}},"parameters":{parameters}}}"#
+        )
+    };
+    // Accepted, and needing a restart: the engine starts with it.
+    let accepted = r#"{"max_connections":10,"reserved_connections":4,"shared_buffers":"300MB"}"#;
+    let c = Container::run(&Options {
+        config: &config("{}"),
+        env: &[],
+    });
+    c.wait_runs(1);
+    std::fs::write(c.config_path(), config(accepted)).unwrap();
+    c.stop();
+    c.start();
+    c.wait_runs(2);
+    let show = |what: &str| {
+        c.superuser_sql(&format!("SHOW {what}"))
+            .stdout
+            .trim()
+            .to_owned()
+    };
+    assert_eq!(show("shared_buffers"), "300MB", "{}", c.logs());
+
+    let refused = [
+        r#"{"wal_level":"minimal"}"#,
+        r#"{"max_wal_senders":0}"#,
+        r#"{"huge_pages":"on"}"#,
+        r#"{"max_connections":2}"#,
+        r#"{"max_connections":10,"reserved_connections":8}"#,
+        r#"{"shared_buffers":"2GB"}"#,
+        r#"{"pre_auth_delay":"30s"}"#,
+        r#"{"post_auth_delay":"30s"}"#,
+        r#"{"fsync":"off"}"#,
+        r#"{"full_page_writes":"off"}"#,
+        r#"{"data_sync_retry":"on"}"#,
+        r#"{"superuser_reserved_connections":0}"#,
+        r#"{"max_connections":100000}"#,
+    ];
+    for bad in refused {
+        let out = c.agent(&["apply-parameters", "-"], Some(bad));
+        assert!(!out.ok, "{bad} was accepted: {}", out.stdout);
+    }
+
+    // In the configuration file at a start: refused, and the last accepted ones stay.
+    for (start, bad) in (3..).zip([refused[0], refused[3], refused[5], refused[6]]) {
+        std::fs::write(c.config_path(), config(bad)).unwrap();
+        c.stop();
+        c.start();
+        c.wait_runs(start);
+        assert_eq!(show("shared_buffers"), "300MB", "{bad}: {}", c.logs());
+    }
+    assert!(c.logs().contains("the parameters are refused"));
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn every_developer_option_is_refused() {
+    let c = started();
+    let names =
+        c.superuser_sql("SELECT name FROM pg_settings WHERE category = 'Developer Options'");
+    assert!(names.stdout.lines().count() > 10, "{}", names.stderr);
+    for name in names.stdout.lines() {
+        let change = format!(r#"{{"{name}":"1"}}"#);
+        let out = c.agent(&["apply-parameters", "-"], Some(&change));
+        assert!(
+            out.stderr.contains("cannot be changed"),
+            "{name}: {}{}",
+            out.stdout,
+            out.stderr
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn an_engine_that_answers_no_one_still_takes_up_a_change() {
+    let c = started();
+    // A delay of every connection, put where the agent would not put it.
+    let script = format!(
+        "D=/var/lib/postgresql/{m}/data; echo \"pre_auth_delay = '30s'\" >> $D/conf.d/20-parameters.conf && /usr/lib/postgresql/{m}/bin/pg_ctl reload -D $D",
+        m = major()
+    );
+    let set = docker(&["exec", "-u", "postgres", &c.name, "sh", "-c", &script]);
+    assert!(set.ok, "{}", set.stderr);
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let status = c.agent(&["status"], None);
+    assert!(status.stdout.contains("starting"), "{}", status.stdout);
+
+    let out = c.agent(&["apply-parameters", "-"], Some("{}"));
+    assert!(out.ok, "{}", out.stderr);
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let status = c.agent(&["status"], None);
+    assert!(status.stdout.contains("running"), "{}", status.stdout);
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn the_agent_keeps_its_connections_when_the_customers_take_all_theirs() {
+    let c = Container::run(&Options {
+        config: &config_with(HASH_A, r#"{"max_connections":10}"#),
+        env: &[],
+    });
+    c.wait_runs(1);
+    let env = format!("PGPASSWORD={PASSWORD_A}");
+    let psql = format!("/usr/lib/postgresql/{}/bin/psql", major());
+    for _ in 0..10 {
+        let held = docker(&[
+            "exec",
+            "-d",
+            "-e",
+            &env,
+            &c.name,
+            &psql,
+            "-h",
+            "127.0.0.1",
+            "-U",
+            "admin",
+            "-d",
+            "postgres",
+            "-c",
+            "SELECT pg_sleep(600)",
+        ]);
+        assert!(held.ok, "{}", held.stderr);
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let out = c.admin_sql(PASSWORD_A, "SELECT 1");
+        if out
+            .stderr
+            .contains("remaining connection slots are reserved")
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the slots did not fill: {}{}",
+            out.stdout,
+            out.stderr
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    assert_eq!(status(&c)["state"], "running");
+    assert!(c.stop().as_secs() < 25);
+    let log = c.logs();
+    assert!(log.contains("the engine shut down cleanly"), "{log}");
+    assert!(
+        !log.contains("the checkpoint before the stop failed"),
+        "{log}"
+    );
+}

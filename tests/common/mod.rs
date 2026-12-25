@@ -1,0 +1,487 @@
+//! Tests against the real engine: the agent runs as process 1 in a container
+//! of the image under test, as it does on the container OS, and the tests
+//! drive it with `docker`.
+//!
+//! `ORIGIN_DB_TEST_IMAGE` names the image. To try the agent without building an
+//! image, name the official `postgres:<major>` image and give
+//! `ORIGIN_DB_TEST_AGENT_BIN` (the musl binary) and `ORIGIN_DB_TEST_MAJOR`: the
+//! binary is mounted into the container. `ORIGIN_DB_TEST_VOLUME_DIR` puts the
+//! volumes in a directory of the host (a tmpfs one is fast) instead of Docker volumes.
+#![allow(dead_code)]
+
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+/// The SCRAM-SHA-256 verifier of the password `correct horse`.
+pub const HASH_A: &str = "SCRAM-SHA-256$4096:EBESExQVFhcYGRobHB0eHw==$UOqfZwCbXXDTuCrizoqrtXrFV8iU37kaMGkhq/x3udE=:KzqaZikndhh8ddarwxITa3uAy5NGsw+BHAXRy6TRhpU=";
+pub const PASSWORD_A: &str = "correct horse";
+/// The verifier of `battery staple`.
+pub const HASH_B: &str = "SCRAM-SHA-256$4096:KCkqKywtLi8wMTIzNDU2Nw==$U5YmtwjMlIT6kpB3HiA/sYInx8s+zNXERAE5KSw9CDc=:YTxB4PwVoHfQcX9qXkCwp5OddAfTcmP0Q7oNaqrGyxU=";
+pub const PASSWORD_B: &str = "battery staple";
+
+/// The steps the agent marks in its log, in the order it takes them.
+pub const STEPS: &[&str] = &[
+    "prepare",
+    "initdb",
+    "commit",
+    "configure",
+    "start",
+    "ready",
+    "extensions",
+    "admin",
+];
+
+static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+pub struct Output {
+    pub ok: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+pub fn docker(args: &[&str]) -> Output {
+    docker_stdin(args, None)
+}
+
+pub fn docker_stdin(args: &[&str], stdin: Option<&str>) -> Output {
+    use std::io::Write;
+    let mut child = Command::new("docker")
+        .args(args)
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("docker is needed for these tests");
+    if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
+        pipe.write_all(text.as_bytes()).unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    Output {
+        ok: out.status.success(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+pub fn image() -> String {
+    std::env::var("ORIGIN_DB_TEST_IMAGE").expect("ORIGIN_DB_TEST_IMAGE names the image under test")
+}
+
+pub fn major() -> u32 {
+    if let Ok(m) = std::env::var("ORIGIN_DB_TEST_MAJOR") {
+        return m.parse().expect("ORIGIN_DB_TEST_MAJOR is a number");
+    }
+    // The image knows its own version.
+    let out = docker(&[
+        "run",
+        "--rm",
+        "--entrypoint",
+        "printenv",
+        &image(),
+        "ORIGIN_DB_ENGINE_MAJOR",
+    ]);
+    out.stdout
+        .trim()
+        .parse()
+        .expect("the image sets ORIGIN_DB_ENGINE_MAJOR")
+}
+
+fn agent_bin() -> Option<String> {
+    std::env::var("ORIGIN_DB_TEST_AGENT_BIN").ok()
+}
+
+pub fn agent_path() -> &'static str {
+    if agent_bin().is_some() {
+        "/agent/origin-database-agent"
+    } else {
+        "/usr/local/bin/origin-database-agent"
+    }
+}
+
+/// Where the volume of a container lives.
+pub struct Volume {
+    spec: String,
+    host_dir: Option<PathBuf>,
+    /// A volume borrowed from another container is not removed with this one.
+    owned: bool,
+}
+
+impl Volume {
+    pub fn new(name: &str) -> Self {
+        match std::env::var("ORIGIN_DB_TEST_VOLUME_DIR") {
+            Ok(dir) => {
+                let path = PathBuf::from(dir).join(name);
+                std::fs::create_dir_all(&path).unwrap();
+                Volume {
+                    spec: path.display().to_string(),
+                    host_dir: Some(path),
+                    owned: true,
+                }
+            }
+            Err(_) => Volume {
+                spec: name.to_owned(),
+                host_dir: None,
+                owned: true,
+            },
+        }
+    }
+
+    fn mount(&self) -> String {
+        format!("{}:/var/lib/postgresql", self.spec)
+    }
+}
+
+impl Drop for Volume {
+    fn drop(&mut self) {
+        if !self.owned {
+            return;
+        }
+        match &self.host_dir {
+            // Owned by the container's service user: removed from inside.
+            Some(dir) => {
+                docker(&[
+                    "run",
+                    "--rm",
+                    "--entrypoint",
+                    "rm",
+                    "-v",
+                    &format!("{}:/v", dir.display()),
+                    &image(),
+                    "-rf",
+                    "/v/",
+                ]);
+                let _ = std::fs::remove_dir(dir);
+            }
+            None => {
+                docker(&["volume", "rm", "-f", &self.spec]);
+            }
+        }
+    }
+}
+
+pub struct Container {
+    pub name: String,
+    pub volume: Volume,
+    config_file: PathBuf,
+    /// Another container owns the volume's files and config: do not remove them.
+    shares_volume: bool,
+}
+
+pub struct Options<'a> {
+    /// The agent's configuration file.
+    pub config: &'a str,
+    /// Extra `-e` variables.
+    pub env: &'a [(&'a str, &'a str)],
+}
+
+impl Container {
+    /// Starts a container of the image: the agent is process 1, `/dev/shm` is 64 MiB as on the container OS.
+    pub fn run(opts: &Options) -> Container {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let name = format!("odb-test-{}-{n}", std::process::id());
+        let config_file = std::env::temp_dir().join(format!("{name}.json"));
+        std::fs::write(&config_file, opts.config).unwrap();
+        let volume = Volume::new(&format!("{name}-data"));
+
+        let mut args: Vec<String> = [
+            "run",
+            "-d",
+            "--name",
+            &name,
+            "--shm-size=64m",
+            "-v",
+            &volume.mount(),
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        args.extend([
+            "-v".into(),
+            format!(
+                "{}:/etc/origin/database-agent.json:ro",
+                config_file.display()
+            ),
+        ]);
+        for (k, v) in opts.env {
+            args.extend(["-e".into(), format!("{k}={v}")]);
+        }
+        let mut container = Container {
+            name: name.clone(),
+            volume,
+            config_file: config_file.clone(),
+            shares_volume: false,
+        };
+        container.push_image_args(&mut args);
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = docker(&refs);
+        assert!(out.ok, "docker run failed: {}", out.stderr);
+        container.shares_volume = false;
+        container
+    }
+
+    pub fn config_path(&self) -> &std::path::Path {
+        &self.config_file
+    }
+
+    /// A new container on this one's volume, started without the pause the first had. Takes the volume over.
+    pub fn restart_without_pause(&self) -> Container {
+        // The killed container's name and volume stay with it; the replacement mounts the same volume.
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let name = format!("odb-test-{}-{n}", std::process::id());
+        let mut args: Vec<String> = [
+            "run",
+            "-d",
+            "--name",
+            &name,
+            "--shm-size=64m",
+            "-v",
+            &self.volume.mount(),
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        args.extend([
+            "-v".into(),
+            format!(
+                "{}:/etc/origin/database-agent.json:ro",
+                self.config_file.display()
+            ),
+        ]);
+        self.push_image_args(&mut args);
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = docker(&refs);
+        assert!(out.ok, "docker run failed: {}", out.stderr);
+        Container {
+            name,
+            volume: Volume {
+                spec: self.volume.spec.clone(),
+                host_dir: None,
+                owned: false,
+            },
+            config_file: self.config_file.clone(),
+            shares_volume: true,
+        }
+    }
+
+    fn push_image_args(&self, args: &mut Vec<String>) {
+        if let Some(bin) = agent_bin() {
+            args.extend([
+                "-v".into(),
+                format!("{bin}:/agent/origin-database-agent:ro"),
+                "-e".into(),
+                "ORIGIN_DB_ENGINE=postgresql".into(),
+                "-e".into(),
+                format!("ORIGIN_DB_ENGINE_MAJOR={}", major()),
+                "--entrypoint".into(),
+                "/agent/origin-database-agent".into(),
+                image(),
+                "run".into(),
+            ]);
+        } else {
+            args.push(image());
+        }
+    }
+
+    /// The identity of the cluster the running engine has, through the engine.
+    pub fn system_identifier_while_running(&self) -> Option<String> {
+        let out = self.superuser_sql("SELECT system_identifier FROM pg_control_system()");
+        out.ok.then(|| out.stdout.trim().to_owned())
+    }
+
+    pub fn logs(&self) -> String {
+        let out = docker(&["logs", &self.name]);
+        format!("{}{}", out.stdout, out.stderr)
+    }
+
+    /// How many times the agent has said that the engine runs, over all starts of the container.
+    pub fn runs(&self) -> usize {
+        self.logs().matches("the engine runs").count()
+    }
+
+    pub fn running(&self) -> bool {
+        docker(&["inspect", "--format", "{{.State.Running}}", &self.name])
+            .stdout
+            .trim()
+            == "true"
+    }
+
+    pub fn exit_code(&self) -> i32 {
+        docker(&["inspect", "--format", "{{.State.ExitCode}}", &self.name])
+            .stdout
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    /// Waits until the agent has said `count` times that the engine runs.
+    pub fn wait_runs(&self, count: usize) {
+        let deadline = Instant::now() + Duration::from_secs(240);
+        while Instant::now() < deadline {
+            if self.runs() >= count {
+                return;
+            }
+            assert!(
+                self.running(),
+                "the container stopped; its log:\n{}",
+                self.logs()
+            );
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        panic!("the engine did not run in time; the log:\n{}", self.logs());
+    }
+
+    /// Waits until the log says the agent is at `step` (it is paused there when ORIGIN_DB_AGENT_PAUSE_AT is set).
+    pub fn wait_step(&self, step: &str) {
+        let needle = format!("paused at step={step}");
+        let deadline = Instant::now() + Duration::from_secs(240);
+        while Instant::now() < deadline {
+            if self.logs().contains(&needle) {
+                return;
+            }
+            assert!(
+                self.running(),
+                "the container stopped; its log:\n{}",
+                self.logs()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("the agent did not reach {step}; the log:\n{}", self.logs());
+    }
+
+    pub fn kill(&self) {
+        assert!(docker(&["kill", "-s", "KILL", &self.name]).ok);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while self.running() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    pub fn start(&self) {
+        let out = docker(&["start", &self.name]);
+        assert!(out.ok, "docker start failed: {}", out.stderr);
+    }
+
+    /// `docker stop` with the container OS's grace period. Returns how long it took.
+    pub fn stop(&self) -> Duration {
+        let t = Instant::now();
+        let out = docker(&["stop", "-t", "30", &self.name]);
+        assert!(out.ok, "docker stop failed: {}", out.stderr);
+        t.elapsed()
+    }
+
+    /// The agent's own command, as a person on the instance runs it.
+    pub fn agent(&self, args: &[&str], stdin: Option<&str>) -> Output {
+        let mut full = vec!["exec", "-i", &self.name, agent_path()];
+        full.extend_from_slice(args);
+        docker_stdin(&full, stdin)
+    }
+
+    /// SQL as the superuser, over the local socket, as the service user.
+    pub fn superuser_sql(&self, sql: &str) -> Output {
+        docker_stdin(
+            &[
+                "exec",
+                "-i",
+                "-u",
+                "postgres",
+                &self.name,
+                &format!("/usr/lib/postgresql/{}/bin/psql", major()),
+                "-X",
+                // No command tags: the output is what the queries return.
+                "-q",
+                "-A",
+                "-t",
+                "-h",
+                "/run/postgresql",
+                "-U",
+                "postgres",
+                "-d",
+                "postgres",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-f",
+                "-",
+            ],
+            Some(sql),
+        )
+    }
+
+    /// SQL as the customer's admin user, over TCP, with a password.
+    pub fn admin_sql(&self, password: &str, sql: &str) -> Output {
+        self.sql_as("admin", password, "postgres", sql)
+    }
+
+    pub fn sql_as(&self, user: &str, password: &str, database: &str, sql: &str) -> Output {
+        let env = format!("PGPASSWORD={password}");
+        docker_stdin(
+            &[
+                "exec",
+                "-i",
+                "-e",
+                &env,
+                &self.name,
+                &format!("/usr/lib/postgresql/{}/bin/psql", major()),
+                "-X",
+                "-A",
+                "-t",
+                "-h",
+                "127.0.0.1",
+                "-U",
+                user,
+                "-d",
+                database,
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-f",
+                "-",
+            ],
+            Some(sql),
+        )
+    }
+
+    /// The cluster's identity, read from the volume while no engine runs on it.
+    pub fn system_identifier(&self) -> Option<String> {
+        let m = major();
+        let out = docker(&[
+            "run",
+            "--rm",
+            "--user",
+            "999",
+            "--entrypoint",
+            &format!("/usr/lib/postgresql/{m}/bin/pg_controldata"),
+            "-v",
+            &self.volume.mount(),
+            &image(),
+            &format!("/var/lib/postgresql/{m}/data"),
+        ]);
+        if !out.ok {
+            return None;
+        }
+        out.stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("Database system identifier:"))
+            .map(|v| v.trim().to_owned())
+    }
+}
+
+impl Drop for Container {
+    fn drop(&mut self) {
+        if std::env::var("ORIGIN_DB_TEST_KEEP").is_ok() {
+            return;
+        }
+        docker(&["rm", "-f", &self.name]);
+        if !self.shares_volume {
+            let _ = std::fs::remove_file(&self.config_file);
+        }
+    }
+}
+
+pub fn config_with(hash: &str, parameters: &str) -> String {
+    format!(r#"{{"admin":{{"password_hash":"{hash}"}},"parameters":{parameters}}}"#)
+}

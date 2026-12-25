@@ -1,0 +1,19 @@
+# Every package the PostgreSQL 19 image takes from PostgreSQL's repository, at its
+# exact version. The build stops when it would take one that is not listed here, or
+# one listed here is not taken (images/Dockerfile).
+gdal-data=3.13.3+dfsg-2.pgdg13+1
+gdal-plugins=3.13.3+dfsg-2.pgdg13+1
+libgdal39=3.13.3+dfsg-2.pgdg13+1
+libgeos-c1t64=3.15.1-1.pgdg13+1
+libgeos3.15.1=3.15.1-1.pgdg13+1
+libpq5=19.0-2.pgdg13+1
+libproj25=9.9.0-1.pgdg13+1
+libsfcgal2=2.3.0-1.pgdg13+1
+postgresql-19=19.0-2.pgdg13+1
+postgresql-19-pgvector=1.0.0-1.pgdg13+1
+postgresql-19-postgis-3=3.7.1+dfsg-1.pgdg13+1
+postgresql-19-postgis-3-scripts=3.7.1+dfsg-1.pgdg13+1
+postgresql-client-19=19.0-2.pgdg13+1
+postgresql-client-common=297.pgdg13+1
+postgresql-common=297.pgdg13+1
+proj-data=9.9.0-1.pgdg13+1
