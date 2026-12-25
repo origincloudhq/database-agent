@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 #
 # Checks that an engine image is reproducible: builds it twice and fails unless
-# the two have the same image digest.
+# the two have the same image digest. If they don't, it prints what differs
+# (diff-images.py).
 #
 #   release/check-image-reproducible.sh <major>
 set -euo pipefail
@@ -22,6 +23,8 @@ for n in first second; do
 done
 
 if ! cmp "${work}/first.digest" "${work}/second.digest"; then
+  "${ROOT}/release/diff-images.py" "${work}/first.tar" "${work}/second.tar" \
+    || echo "could not list the differences"
   fail "two builds of one commit give different images: $(cat "${work}/first.digest") and $(cat "${work}/second.digest")"
 fi
 echo "reproducible: $(cat "${work}/first.digest")"
