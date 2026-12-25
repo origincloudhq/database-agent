@@ -17,7 +17,6 @@ const RESERVED: &[&str] = &[
     "cluster_name",
     "config_file",
     "data_directory",
-    "debug_io_direct",
     "dynamic_library_path",
     "dynamic_shared_memory_type",
     "extension_control_path",
@@ -77,6 +76,37 @@ const RESERVED: &[&str] = &[
     "wal_level",
 ];
 
+/// PostgreSQL's developer options, all of them: they are for debugging the
+/// server itself, and some delay every connection or damage data.
+const DEVELOPER_OPTIONS: &[&str] = &[
+    "allow_in_place_tablespaces",
+    "allow_system_table_mods",
+    "backtrace_functions",
+    "composite_type_mismatch",
+    "debug_discard_caches",
+    "debug_io_direct",
+    "debug_logical_replication_streaming",
+    "debug_parallel_query",
+    "ignore_checksum_failure",
+    "ignore_invalid_pages",
+    "ignore_system_indexes",
+    "jit_debugging_support",
+    "jit_dump_bitcode",
+    "jit_expressions",
+    "jit_profiling_support",
+    "jit_tuple_deforming",
+    "post_auth_delay",
+    "pre_auth_delay",
+    "remove_temp_files_after_crash",
+    "send_abort_for_crash",
+    "send_abort_for_kill",
+    "trace_connection_negotiation",
+    "trace_notify",
+    "trace_sort",
+    "wal_consistency_checking",
+    "zero_damaged_pages",
+];
+
 pub fn validate(parameters: &Parameters) -> Result<()> {
     for (name, value) in parameters {
         let valid_name = !name.is_empty()
@@ -88,7 +118,7 @@ pub fn validate(parameters: &Parameters) -> Result<()> {
         if !valid_name {
             return Err(Error::Invalid(format!("{name:?} is not a parameter name")));
         }
-        if RESERVED.contains(&name.as_str()) {
+        if RESERVED.contains(&name.as_str()) || DEVELOPER_OPTIONS.contains(&name.as_str()) {
             return Err(Error::Invalid(format!(
                 "{name} is set by the agent and cannot be changed"
             )));
@@ -194,6 +224,8 @@ mod tests {
             "local_preload_libraries",
             "dynamic_library_path",
             "ssl_passphrase_command",
+            "pre_auth_delay",
+            "post_auth_delay",
         ] {
             assert!(validate(&p(&[(bad, "x")])).is_err(), "{bad}");
         }

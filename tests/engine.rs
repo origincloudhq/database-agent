@@ -581,6 +581,8 @@ fn what_would_keep_the_engine_from_starting_is_refused() {
         r#"{"max_connections":2}"#,
         r#"{"max_connections":10,"reserved_connections":8}"#,
         r#"{"shared_buffers":"2GB"}"#,
+        r#"{"pre_auth_delay":"30s"}"#,
+        r#"{"post_auth_delay":"30s"}"#,
         r#"{"max_connections":100000}"#,
     ];
     for bad in refused {
@@ -589,7 +591,7 @@ fn what_would_keep_the_engine_from_starting_is_refused() {
     }
 
     // In the configuration file at a start: refused, and the last accepted ones stay.
-    for (start, bad) in (3..).zip([refused[0], refused[3], refused[5]]) {
+    for (start, bad) in (3..).zip([refused[0], refused[3], refused[5], refused[6]]) {
         std::fs::write(c.config_path(), config(bad)).unwrap();
         c.stop();
         c.start();
@@ -597,4 +599,45 @@ fn what_would_keep_the_engine_from_starting_is_refused() {
         assert_eq!(show("shared_buffers"), "300MB", "{bad}: {}", c.logs());
     }
     assert!(c.logs().contains("the parameters are refused"));
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn every_developer_option_is_refused() {
+    let c = started();
+    let names =
+        c.superuser_sql("SELECT name FROM pg_settings WHERE category = 'Developer Options'");
+    assert!(names.stdout.lines().count() > 10, "{}", names.stderr);
+    for name in names.stdout.lines() {
+        let change = format!(r#"{{"{name}":"1"}}"#);
+        let out = c.agent(&["apply-parameters", "-"], Some(&change));
+        assert!(
+            out.stderr.contains("cannot be changed"),
+            "{name}: {}{}",
+            out.stdout,
+            out.stderr
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn an_engine_that_answers_no_one_still_takes_up_a_change() {
+    let c = started();
+    // A delay of every connection, put where the agent would not put it.
+    let script = format!(
+        "D=/var/lib/postgresql/{m}/data; echo \"pre_auth_delay = '30s'\" >> $D/conf.d/20-parameters.conf && /usr/lib/postgresql/{m}/bin/pg_ctl reload -D $D",
+        m = major()
+    );
+    let set = docker(&["exec", "-u", "postgres", &c.name, "sh", "-c", &script]);
+    assert!(set.ok, "{}", set.stderr);
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let status = c.agent(&["status"], None);
+    assert!(status.stdout.contains("starting"), "{}", status.stdout);
+
+    let out = c.agent(&["apply-parameters", "-"], Some("{}"));
+    assert!(out.ok, "{}", out.stderr);
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let status = c.agent(&["status"], None);
+    assert!(status.stdout.contains("running"), "{}", status.stdout);
 }

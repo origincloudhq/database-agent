@@ -44,7 +44,7 @@ const PRELOADED_EXTENSIONS: &[&str] = &["pg_stat_statements"];
 fn validate_admin_user(user: &str) -> Result<()> {
     if user.is_empty()
         || user.len() > 63
-        || user == "postgres"
+        || matches!(user, "postgres" | "public" | "none")
         || user.starts_with("pg_")
         || user.chars().any(|c| c == '$' || c.is_control())
     {
@@ -206,13 +206,9 @@ impl PostgresEngine {
         files::sync_dir(&self.version_dir()).map_err(Error::io("sync the data directory's parent"))
     }
 
-    /// The agent's files in the cluster, written again on every start.
-    fn write_configuration(&self) -> Result<()> {
-        let data = self.data_dir();
-        let conf_d = data.join("conf.d");
-        fs::create_dir_all(&conf_d).map_err(Error::io(format!("create {}", conf_d.display())))?;
-
-        let main = format!(
+    /// `postgresql.conf`: the agent's own settings, then what `includes` names.
+    fn main_configuration(&self, includes: &str) -> String {
+        format!(
             "# Written by origin-database-agent at every start: changes are overwritten.\n\
              # The customer's parameters are in conf.d/20-parameters.conf.\n\
              listen_addresses = '*'\n\
@@ -225,9 +221,18 @@ impl PostgresEngine {
              logging_collector = off\n\
              log_destination = 'stderr'\n\
              log_line_prefix = '%m [%p] %q%u@%d '\n\
-             include_dir = 'conf.d'\n",
+             {includes}\n",
             socket = params::quote(&self.settings.run_dir.to_string_lossy()),
-        );
+        )
+    }
+
+    /// The agent's files in the cluster, written again on every start.
+    fn write_configuration(&self) -> Result<()> {
+        let data = self.data_dir();
+        let conf_d = data.join("conf.d");
+        fs::create_dir_all(&conf_d).map_err(Error::io(format!("create {}", conf_d.display())))?;
+
+        let main = self.main_configuration("include_dir = 'conf.d'");
         files::write_atomic(&data.join("postgresql.conf"), &main)?;
 
         // The superuser: the local socket only. Everyone else: a password.
@@ -284,6 +289,25 @@ impl PostgresEngine {
         Ok(())
     }
 
+    /// Whether the postmaster runs, whether or not it answers.
+    fn postmaster_runs(&self) -> Result<bool> {
+        if !self.data_dir().join("PG_VERSION").exists() {
+            return Ok(false);
+        }
+        let mut cmd = self.client().command("pg_ctl");
+        cmd.args(["status", "-D"]).arg(self.data_dir());
+        let out = crate::proc::run(cmd, None, Duration::from_secs(30))?;
+        match out.status.code() {
+            Some(0) => Ok(true),
+            Some(3) => Ok(false),
+            _ => Err(Error::Engine(format!(
+                "pg_ctl status failed ({}): {}",
+                out.status,
+                out.stderr.trim()
+            ))),
+        }
+    }
+
     fn reload_engine(&self) -> Result<()> {
         let mut cmd = self.client().command("pg_ctl");
         cmd.args(["reload", "-D"]).arg(self.data_dir());
@@ -304,19 +328,19 @@ impl PostgresEngine {
         Ok(rows.into_iter().map(|r| r[0].clone()).collect())
     }
 
-    /// Checks the configuration files the way a start would read them, without
-    /// starting. `postgres -C` refuses a wrong name or value; what a start
+    /// Checks the configuration with `parameters` the way a start would read it,
+    /// without starting, and before it becomes the live one. `postgres -C` refuses a wrong name or value; what a start
     /// refuses only later, the agent checks on the values `-C` reports.
     ///
     /// `-C` computes the shared memory only where no engine runs, so it gets a
-    /// scratch data directory with the cluster's control file and the real
-    /// configuration.
-    fn check_configuration(&self) -> Result<()> {
+    /// scratch data directory with the cluster's control file, and there a copy
+    /// of the configuration that includes `parameters` in place of the live ones.
+    fn check_configuration(&self, parameters: &Parameters) -> Result<()> {
         let scratch = self
             .settings
             .run_dir
             .join(format!("config-check-{}", std::process::id()));
-        let checked = self.make_scratch(&scratch).and_then(|()| {
+        let checked = self.make_scratch(&scratch, parameters).and_then(|()| {
             let value = |name: &str| self.configured(&scratch, name);
             let shared = value("shared_memory_size")?;
             let connections = value("max_connections")?;
@@ -340,23 +364,32 @@ impl PostgresEngine {
         checked
     }
 
-    fn make_scratch(&self, scratch: &Path) -> Result<()> {
+    fn make_scratch(&self, scratch: &Path, parameters: &Parameters) -> Result<()> {
         let data = self.data_dir();
         let _ = fs::remove_dir_all(scratch);
+        let candidate = scratch.join("parameters.conf");
+        let include = |path: &Path| format!("include = {}", params::quote(&path.to_string_lossy()));
+        let main = self.main_configuration(&format!(
+            "{}\n{}",
+            include(&data.join("conf.d").join("10-defaults.conf")),
+            include(&candidate),
+        ));
         let make = || -> std::io::Result<()> {
             fs::create_dir_all(scratch.join("global"))?;
             fs::set_permissions(scratch, fs::Permissions::from_mode(0o700))?;
             for file in ["PG_VERSION", "global/pg_control"] {
                 fs::copy(data.join(file), scratch.join(file))?;
             }
-            fs::write(scratch.join("postgresql.auto.conf"), "")
+            fs::write(scratch.join("postgresql.auto.conf"), "")?;
+            fs::write(scratch.join("postgresql.conf"), &main)?;
+            fs::write(&candidate, params::render(parameters))
         };
         make().map_err(Error::io(format!("create {}", scratch.display())))
     }
 
     /// The number the configuration gives `name`.
     fn configured(&self, scratch: &Path, name: &str) -> Result<u64> {
-        let config = self.data_dir().join("postgresql.conf");
+        let config = scratch.join("postgresql.conf");
         let mut cmd = self.client().command("postgres");
         cmd.arg("-D")
             .arg(scratch)
@@ -521,33 +554,30 @@ impl Engine for PostgresEngine {
         if changed.is_empty() {
             return Ok(ApplyOutcome::default());
         }
+        // A configuration the engine refuses never becomes the live one: the next start would fail on it.
+        self.check_configuration(parameters)?;
         let path = self.user_parameters_path();
         files::write_atomic(&path, &params::render(parameters))?;
 
-        // A configuration the engine refuses must not stay: the next start would fail on it.
-        if let Err(e) = self.check_configuration() {
-            let _ = files::write_atomic(&path, &params::render(&old));
-            return Err(e);
-        }
         let waits = |changed| {
             Ok(ApplyOutcome {
                 on_next_start: changed,
                 ..Default::default()
             })
         };
-        let ready = self.client().ready();
-        if ready == Readiness::Down {
+        if !self.postmaster_runs()? {
             return waits(changed);
         }
-        // Through a signal, not a session: the engine takes the file up even
-        // when no one can connect, so that it never runs on what the file no
-        // longer holds, and a change that locked everyone out can be undone.
+        // Through a signal, not a session, and whether or not the engine
+        // answers: it takes the file up even when no one can connect, so that it
+        // never runs on what the file no longer holds, and a change that locked
+        // everyone out can be undone.
         if let Err(e) = self.reload_engine() {
             let _ = files::write_atomic(&path, &params::render(&old));
             return Err(e);
         }
-        // Starting up, in recovery: it has the signal, but cannot be asked yet.
-        if ready != Readiness::Ready {
+        // Starting up or not answering: it has the signal, but cannot be asked.
+        if self.client().ready() != Readiness::Ready {
             return waits(changed);
         }
         let restart_required = self.needing_restart(&changed)?;
@@ -594,8 +624,8 @@ impl Engine for PostgresEngine {
             pending_restart: Vec::new(),
         };
         match self.client().ready() {
-            Readiness::Down => Ok(stopped),
-            Readiness::Starting => Ok(Status {
+            Readiness::Down if !self.postmaster_runs()? => Ok(stopped),
+            Readiness::Down | Readiness::Starting => Ok(Status {
                 state: RunState::Starting,
                 ..stopped
             }),
@@ -649,6 +679,8 @@ mod tests {
         for bad in [
             "",
             "postgres",
+            "public",
+            "none",
             "pg_monitor",
             "a$do$b",
             "a\nb",

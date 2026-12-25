@@ -117,11 +117,14 @@ fn reload(
     last: &Option<(String, ScramVerifier)>,
 ) -> Result<Option<(String, ScramVerifier)>> {
     let config = Config::load(&settings.config_path)?;
-    let outcome = engine.apply_parameters(&config.parameter_texts())?;
-    log::info(&format!(
-        "parameters: reloaded {:?}, restart required {:?}",
-        outcome.reloaded, outcome.restart_required
-    ));
+    let applied = engine.apply_parameters(&config.parameter_texts());
+    if let Ok(outcome) = &applied {
+        log::info(&format!(
+            "parameters: reloaded {:?}, restart required {:?}",
+            outcome.reloaded, outcome.restart_required
+        ));
+    }
+    // Whatever became of the parameters: a new password does not wait for them.
     let admin = config.admin_hash()?;
     if let Some((user, hash)) = &admin
         && last != &admin
@@ -130,6 +133,7 @@ fn reload(
         engine.set_admin_hash(hash)?;
         log::info("the admin password hash was set");
     }
+    applied?;
     Ok(admin.or_else(|| last.clone()))
 }
 

@@ -54,8 +54,8 @@ pub struct ApplyOutcome {
     /// Changed parameters that take effect only after a restart.
     pub restart_required: Vec<String>,
     /// Changed parameters the engine could not be asked about: it is stopped and
-    /// takes them up when it starts, or it is starting up, and then those a
-    /// reload can change apply at once.
+    /// takes them up when it starts, or it runs but does not answer yet, and
+    /// then it has been told to reload and those a reload can change apply.
     pub on_next_start: Vec<String>,
 }
 
