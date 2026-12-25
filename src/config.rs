@@ -116,8 +116,23 @@ impl Config {
     }
 
     pub fn parse(bytes: &[u8]) -> Result<Self> {
-        // serde_json's message names the position, never the text.
-        serde_json::from_slice(bytes).map_err(|e| Error::Config(e.to_string()))
+        // serde_json's message quotes the offending value, which can be the
+        // admin's verifier or a credential: report only the kind and position.
+        serde_json::from_slice(bytes).map_err(|e| {
+            let kind = match e.classify() {
+                serde_json::error::Category::Io => "unreadable",
+                serde_json::error::Category::Syntax => "not valid JSON",
+                serde_json::error::Category::Data => {
+                    "a value of the wrong type or an unknown field"
+                }
+                serde_json::error::Category::Eof => "cut short",
+            };
+            Error::Config(format!(
+                "{kind} at line {}, column {}",
+                e.line(),
+                e.column()
+            ))
+        })
     }
 
     pub fn admin_hash(&self) -> Result<Option<(String, ScramVerifier)>> {
@@ -147,6 +162,21 @@ mod tests {
         assert_eq!(p["fsync"], "true");
         assert_eq!(p["work_mem"], "8MB");
         assert_eq!(p["random_page_cost"], "1.1");
+    }
+
+    #[test]
+    fn a_config_of_the_wrong_shape_is_reported_without_its_values() {
+        let secret = "SCRAM-SHA-256$4096:c2VjcmV0c2FsdA==$stored:server";
+        for doc in [
+            format!(r#"{{"admin":"{secret}"}}"#),
+            format!(r#"{{"admin":{{"password_hash":["{secret}"]}}}}"#),
+            format!(r#"{{"{secret}":1}}"#),
+            format!(r#"{{"admin":{{"password_hash":"{secret}""#),
+        ] {
+            let e = Config::parse(doc.as_bytes()).unwrap_err().to_string();
+            assert!(!e.contains("c2VjcmV0c2FsdA"), "{e}");
+            assert!(e.contains("line 1"), "{e}");
+        }
     }
 
     #[test]
