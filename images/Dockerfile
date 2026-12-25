@@ -100,7 +100,7 @@ RUN --mount=type=bind,from=pgdg-key,source=/pgdg.asc,target=/pgdg.asc \
     # Nothing that differs from one build to the next, and nothing to install packages with later.
     find /etc/ssl -name '*snakeoil*' -delete; \
     rm -f /etc/apt/sources.list.d/pgdg.sources /etc/apt/sources.list.d/debian.sources /etc/apt/apt.conf.d/10-snapshot /usr/share/keyrings/pgdg.asc; \
-    rm -rf /var/lib/apt/lists/* /var/cache/apt /var/log/apt /var/log/dpkg.log /var/log/alternatives.log /var/cache/ldconfig/aux-cache /etc/*-; \
+    rm -rf /var/lib/apt/lists/* /var/cache/apt /var/log/apt /var/log/dpkg.log /var/log/alternatives.log /var/cache/ldconfig/aux-cache /var/cache/fontconfig /var/cache/debconf/*-old /var/lib/dpkg/*-old /etc/*-; \
     day="$((SOURCE_DATE_EPOCH / 86400))"; \
     awk -F: -v OFS=: -v day="${day}" '$3 != "" { $3 = day } { print }' /etc/shadow > /etc/shadow.new; \
     cat /etc/shadow.new > /etc/shadow; \

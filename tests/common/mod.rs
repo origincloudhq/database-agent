@@ -393,6 +393,8 @@ impl Container {
                 &self.name,
                 &format!("/usr/lib/postgresql/{}/bin/psql", major()),
                 "-X",
+                // No command tags: the output is what the queries return.
+                "-q",
                 "-A",
                 "-t",
                 "-h",

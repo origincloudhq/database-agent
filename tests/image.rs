@@ -43,7 +43,7 @@ fn only_the_allowlisted_extensions_are_installed() {
             "{name} is installed and is not in images/extensions.allowlist"
         );
         assert!(
-            trusted == "t" || needs_superuser(name),
+            trusted == "true" || needs_superuser(name),
             "{name} needs a superuser, so it is not an extension a customer can create"
         );
         found.insert(name.to_owned());
