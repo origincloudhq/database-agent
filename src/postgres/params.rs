@@ -5,30 +5,38 @@ use crate::error::{Error, Result};
 
 /// Parameters the agent decides. The customer cannot set them: they keep the
 /// engine reachable only where it should be, keep the images' known limits
-/// worked around, and belong to features that come with their own issues.
+/// worked around, belong to features that come with their own issues, or load
+/// code and run commands, which can lock everyone out, the agent included.
 const RESERVED: &[&str] = &[
+    "archive_cleanup_command",
     "archive_command",
     "archive_library",
     "archive_mode",
     "cluster_name",
     "config_file",
     "data_directory",
+    "dynamic_library_path",
     "dynamic_shared_memory_type",
+    "extension_control_path",
     "external_pid_file",
     "hba_file",
     "ident_file",
     "include",
     "include_dir",
     "include_if_exists",
+    "jit_provider",
     "listen_addresses",
+    "local_preload_libraries",
     "log_destination",
     "log_directory",
     "log_filename",
     "logging_collector",
+    "oauth_validator_libraries",
     "password_encryption",
     "port",
     "primary_conninfo",
     "primary_slot_name",
+    "recovery_end_command",
     "recovery_target",
     "recovery_target_action",
     "recovery_target_inclusive",
@@ -38,12 +46,14 @@ const RESERVED: &[&str] = &[
     "recovery_target_timeline",
     "recovery_target_xid",
     "restore_command",
+    "session_preload_libraries",
     "shared_preload_libraries",
     "ssl",
     "ssl_ca_file",
     "ssl_cert_file",
     "ssl_crl_file",
     "ssl_key_file",
+    "ssl_passphrase_command",
     "unix_socket_directories",
     "unix_socket_group",
     "unix_socket_permissions",
@@ -162,6 +172,10 @@ mod tests {
             "shared_preload_libraries",
             "dynamic_shared_memory_type",
             "include_dir",
+            "session_preload_libraries",
+            "local_preload_libraries",
+            "dynamic_library_path",
+            "ssl_passphrase_command",
         ] {
             assert!(validate(&p(&[(bad, "x")])).is_err(), "{bad}");
         }

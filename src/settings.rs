@@ -22,6 +22,9 @@ pub struct Settings {
     pub config_path: PathBuf,
     /// How long a planned stop may take. The container gets 30 seconds.
     pub stop_grace: Duration,
+    pub walg: PathBuf,
+    /// How long one call of WAL-G may take.
+    pub walg_timeout: Duration,
 }
 
 impl Settings {
@@ -46,7 +49,17 @@ impl Settings {
                 })?),
                 None => Duration::from_secs(25),
             };
+        let walg_timeout = match get("ORIGIN_DB_WALG_TIMEOUT_SECS") {
+            Some(s) => Duration::from_secs(s.parse().map_err(|_| {
+                Error::Config("ORIGIN_DB_WALG_TIMEOUT_SECS is not a number".into())
+            })?),
+            None => Duration::from_secs(20),
+        };
         Ok(Self {
+            walg: get("ORIGIN_DB_WALG")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/usr/local/bin/wal-g")),
+            walg_timeout,
             bin_dir: get("ORIGIN_DB_BIN_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(format!("/usr/lib/postgresql/{major}/bin"))),

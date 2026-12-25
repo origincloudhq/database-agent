@@ -113,3 +113,49 @@ fn the_image_has_the_agent_and_wal_g_and_few_layers() {
         env.stdout
     );
 }
+
+/// Waits for what the start-up check of the backup location said.
+fn backup_check(config: &str) -> (Container, String) {
+    let c = Container::run(&Options { config, env: &[] });
+    c.wait_runs(1);
+    let line = c
+        .logs()
+        .lines()
+        .find(|l| l.contains("backup location"))
+        .expect("the check says how it went")
+        .to_owned();
+    (c, line)
+}
+
+#[test]
+#[ignore = "needs Docker and the built image"]
+fn the_start_up_check_uploads_to_the_backup_location() {
+    let (c, line) = backup_check(r#"{"backup":{"location":"/tmp"}}"#);
+    assert!(line.contains("takes uploads"), "{}", c.logs());
+    let uploaded = docker(&[
+        "exec",
+        &c.name,
+        "cat",
+        "/tmp/origin-database-agent/start-up-check",
+    ]);
+    assert!(uploaded.ok, "{}", uploaded.stderr);
+}
+
+/// A real S3 endpoint with a publicly trusted certificate, and keys it does not
+/// know: its refusal shows that WAL-G verified the certificate and got through.
+/// Without the image's CA bundle WAL-G retries the handshake until the timeout.
+#[test]
+#[ignore = "needs Docker, the built image and the internet"]
+fn wal_g_reaches_a_publicly_trusted_tls_endpoint() {
+    let (c, line) = backup_check(
+        r#"{"backup":{"location":"s3://origin-database-agent-tls-check/ci","environment":{"AWS_REGION":"us-east-1","AWS_ACCESS_KEY_ID":"no-such-key-id","AWS_SECRET_ACCESS_KEY":"no-such-secret-key"}}}}"#,
+    );
+    assert!(
+        ["403", "InvalidAccessKeyId", "AccessDenied"]
+            .iter()
+            .any(|answer| line.contains(answer)),
+        "no answer from the endpoint:\n{}",
+        c.logs()
+    );
+    assert!(!c.logs().contains("no-such-secret-key"));
+}

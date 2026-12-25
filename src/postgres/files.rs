@@ -11,7 +11,8 @@ pub fn write_atomic(path: &Path, contents: &str) -> Result<()> {
     let dir = path
         .parent()
         .ok_or_else(|| Error::Engine(format!("{} has no directory", path.display())))?;
-    let tmp = path.with_extension("agent-tmp");
+    // A name of this process's own: a command may write while a reload does.
+    let tmp = path.with_extension(format!("agent-tmp-{}", std::process::id()));
     let write = || -> std::io::Result<()> {
         let mut f = File::create(&tmp)?;
         f.write_all(contents.as_bytes())?;

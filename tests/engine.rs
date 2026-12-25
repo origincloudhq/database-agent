@@ -139,6 +139,9 @@ fn parameters_are_reloaded_or_wait_for_a_restart_and_say_which() {
         r#"{"no_such_parameter":"1"}"#,
         r#"{"listen_addresses":"127.0.0.1"}"#,
         r#"{"shared_preload_libraries":""}"#,
+        r#"{"session_preload_libraries":"nope"}"#,
+        r#"{"local_preload_libraries":"nope"}"#,
+        r#"{"dynamic_library_path":"/tmp"}"#,
     ] {
         let out = c.agent(&["apply-parameters", "-"], Some(bad));
         assert!(!out.ok, "{bad} was accepted");
@@ -389,7 +392,7 @@ fn an_unplanned_stop_is_a_crash_recovery_and_the_agent_exits_non_zero() {
 #[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
 fn no_log_line_and_no_statistics_view_holds_the_password_hash() {
     // The most talkative settings the customer can ask for.
-    let params = r#"{"log_statement":"all","log_min_duration_statement":0,"log_min_messages":"debug1","pg_stat_statements.track":"all","track_activities":true}"#;
+    let params = r#"{"log_statement":"all","log_min_duration_statement":0,"log_min_messages":"debug1","pg_stat_statements.track":"all","track_activities":true,"log_transaction_sample_rate":1,"debug_print_parse":true,"debug_print_rewritten":true,"debug_print_plan":true}"#;
     let c = Container::run(&Options {
         config: &config_with(HASH_A, params),
         env: &[],
@@ -450,5 +453,49 @@ fn no_log_line_and_no_statistics_view_holds_the_password_hash() {
             !views.stdout.contains(secret.as_str()),
             "a statistics view holds {secret:?}"
         );
+    }
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn the_customers_settings_do_not_stop_the_agents_own_work() {
+    // Set from the first start on, when the agent creates the extensions and the admin.
+    let params = r#"{"default_transaction_read_only":true,"search_path":"nope"}"#;
+    let c = Container::run(&Options {
+        config: &config_with(HASH_A, params),
+        env: &[],
+    });
+    c.wait_runs(1);
+    c.stop();
+    c.start();
+    c.wait_runs(2);
+    let out = c.agent(&["set-admin-hash"], Some(HASH_B));
+    assert!(out.ok, "{}", out.stderr);
+    assert!(c.admin_sql(PASSWORD_B, "SELECT 1").ok, "{}", c.logs());
+    assert!(c.agent(&["status"], None).ok);
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn a_reload_takes_the_admins_name_from_the_configuration() {
+    // Started without an admin: the name comes with the reload.
+    let c = Container::run(&Options {
+        config: "{}",
+        env: &[],
+    });
+    c.wait_runs(1);
+    for user in ["app_owner", "other_owner"] {
+        let config = format!(r#"{{"admin":{{"user":"{user}","password_hash":"{HASH_A}"}}}}"#);
+        std::fs::write(c.config_path(), config).unwrap();
+        assert!(docker(&["kill", "-s", "HUP", &c.name]).ok);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !c.sql_as(user, PASSWORD_A, "postgres", "SELECT 1").ok {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{user} cannot log in: {}",
+                c.logs()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
     }
 }

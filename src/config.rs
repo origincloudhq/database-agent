@@ -4,7 +4,8 @@
 //! {
 //!   "instance": { "memory_mib": 4096, "vcpus": 2 },
 //!   "admin": { "user": "admin", "password_hash": "SCRAM-SHA-256$..." },
-//!   "parameters": { "max_connections": 200, "work_mem": "8MB" }
+//!   "parameters": { "max_connections": 200, "work_mem": "8MB" },
+//!   "backup": { "location": "s3://bucket/prefix", "environment": { "AWS_REGION": "..." } }
 //! }
 //! ```
 //!
@@ -28,6 +29,27 @@ pub struct Config {
     pub admin: Option<AdminConfig>,
     #[serde(default)]
     pub parameters: BTreeMap<String, ParamValue>,
+    pub backup: Option<BackupConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackupConfig {
+    /// `s3://bucket/prefix`, or the absolute path of a directory.
+    pub location: String,
+    /// WAL-G's other settings, its credentials among them.
+    #[serde(default)]
+    pub environment: BTreeMap<String, String>,
+}
+
+// Not derived: the credentials must not be printed.
+impl std::fmt::Debug for BackupConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BackupConfig")
+            .field("location", &self.location)
+            .field("environment", &self.environment.keys().collect::<Vec<_>>())
+            .finish()
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]

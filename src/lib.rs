@@ -13,3 +13,4 @@ pub mod proc;
 pub mod scram;
 pub mod settings;
 pub mod signals;
+pub mod walg;

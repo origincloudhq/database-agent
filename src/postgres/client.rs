@@ -2,8 +2,10 @@
 //! container's local socket, with the SQL on its standard input.
 //!
 //! What the agent sends never reaches a log or a statistics view, even a
-//! password verifier: its sessions turn off statement logging, the logging of
-//! a failed statement, the activity view and `pg_stat_statements`.
+//! password verifier: nothing its sessions do is written to the server's log,
+//! and they are not in the activity view or `pg_stat_statements`. The agent
+//! reports their errors itself. The customer's settings that would stop them
+//! working (read-only transactions, timeouts) do not apply to them.
 
 use crate::error::{Error, Result};
 use crate::proc;
@@ -84,12 +86,27 @@ impl Client {
         .env(
             "PGOPTIONS",
             [
-                "-c log_statement=none",
+                // Nothing from these sessions reaches the server's log...
+                "-c log_min_messages=panic",
                 "-c log_min_error_statement=panic",
+                // ...and what would write a statement there is off as well.
+                "-c log_statement=none",
+                "-c log_transaction_sample_rate=0",
+                "-c debug_print_parse=off",
+                "-c debug_print_rewritten=off",
+                "-c debug_print_plan=off",
                 "-c log_min_duration_statement=-1",
                 "-c log_min_duration_sample=-1",
                 "-c track_activities=off",
                 "-c pg_stat_statements.track=none",
+                // The customer's settings must not stop the agent's own work.
+                "-c default_transaction_read_only=off",
+                "-c statement_timeout=0",
+                "-c lock_timeout=0",
+                "-c transaction_timeout=0",
+                "-c idle_in_transaction_session_timeout=0",
+                "-c search_path=public",
+                "-c standard_conforming_strings=on",
                 "-c application_name=origin-database-agent",
             ]
             .join(" "),

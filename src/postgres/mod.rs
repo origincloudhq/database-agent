@@ -62,6 +62,11 @@ impl PostgresEngine {
         self
     }
 
+    /// The role `set_admin_hash` sets from now on.
+    pub fn set_admin_user(&mut self, user: &str) {
+        self.admin_user = user.to_owned();
+    }
+
     pub fn with_interrupt(mut self, flag: Arc<AtomicBool>) -> Self {
         self.interrupt = flag;
         self
@@ -235,6 +240,12 @@ impl PostgresEngine {
             }
         }
         Ok(())
+    }
+
+    fn reload_engine(&self) -> Result<()> {
+        let mut cmd = self.client().command("pg_ctl");
+        cmd.args(["reload", "-D"]).arg(self.data_dir());
+        self.run_tool(cmd, "pg_ctl reload")
     }
 
     /// The names of `names` whose change needs a restart.
@@ -427,8 +438,14 @@ impl Engine for PostgresEngine {
                 ..Default::default()
             });
         }
+        // Through a signal, not a session: the engine takes the file up even
+        // when no one can connect, so that it never runs on what the file no
+        // longer holds, and a change that locked everyone out can be undone.
+        if let Err(e) = self.reload_engine() {
+            let _ = files::write_atomic(&path, &params::render(&old));
+            return Err(e);
+        }
         let restart_required = self.needing_restart(&changed)?;
-        self.client().exec("SELECT pg_reload_conf()", SQL_TIMEOUT)?;
         let reloaded = changed
             .iter()
             .filter(|n| !restart_required.contains(n))

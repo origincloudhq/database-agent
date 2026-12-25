@@ -48,17 +48,26 @@ later issue; until then a configuration file and a few commands drive it.
   network.
 - **Takes the admin password only as a hash.** A SCRAM-SHA-256 verifier
   (`SCRAM-SHA-256$4096:<salt>$<StoredKey>:<ServerKey>`). Anything else is refused. The
-  hash is never logged: the agent's own sessions turn off statement logging, the logging
-  of failed statements, the activity view and `pg_stat_statements`, and an error of the
+  hash is never logged: nothing the agent's own sessions do is written to the server's
+  log, they are not in the activity view or `pg_stat_statements`, and an error of the
   password statement says nothing of its text. The tests check that no log line and no
-  statistics view holds it, even when the customer asks for `log_statement = all`.
+  statistics view holds it, with the customer's most talkative settings.
+- **Is not stopped by the customer's settings.** Its sessions turn off read-only
+  transactions and the statement, lock and transaction timeouts.
 - **Applies parameters under PostgreSQL's own names** (`max_connections`). It checks them
   with the engine (`postgres -C`) before they stay, writes them to
   `conf.d/20-parameters.conf`, reloads, and says which parameters took effect through
   the reload and which wait for a restart. A refused change leaves the previous file.
+  The reload is a signal to the engine, so it needs no session.
   Parameters the agent decides (`listen_addresses`, `shared_preload_libraries`,
   `dynamic_shared_memory_type`, the log destination, the settings of replication,
-  archiving and TLS to come) cannot be set.
+  archiving and TLS to come) cannot be set, nor can those that load code or run commands
+  (`session_preload_libraries`, `dynamic_library_path`, `ssl_passphrase_command` and the
+  like).
+- **Checks the backup location at the start.** With a `backup` in the configuration, it
+  uploads one small object with WAL-G (`origin-database-agent/start-up-check`) before the
+  engine accepts writes. A failure is logged and the engine starts all the same. Every
+  call of WAL-G is ended after 20 seconds (`ORIGIN_DB_WALG_TIMEOUT_SECS`).
 - **Derives defaults from the instance.** `shared_buffers` (25% of the memory),
   `effective_cache_size`, `maintenance_work_mem`, `work_mem`, `max_connections`, the
   worker and WAL sizes: see `src/postgres/defaults.rs`. The customer's parameters
@@ -78,9 +87,11 @@ later issue; until then a configuration file and a few commands drive it.
 - **Privileges:** it starts as root, because the mount point of a new volume belongs to
   root, creates the two directories, and then becomes the `postgres` user (uid 999) for
   good: the engine and everything the agent does afterwards are unprivileged.
-- **Network:** none of its own. The engine listens on port 5432 of the host network; the
-  agent talks to it over the local socket only. It makes no outgoing connection.
-- **Processes:** the engine and its tools (`initdb`, `psql`, `pg_isready`, `postgres -C`).
+- **Network:** the engine listens on port 5432 of the host network; the agent talks to it
+  over the local socket only. The one outgoing connection is WAL-G's, to the configured
+  backup location.
+- **Processes:** the engine and its tools (`initdb`, `psql`, `pg_isready`, `pg_ctl`,
+  `postgres -C`), and `wal-g`.
 
 ## Running it
 
@@ -100,12 +111,17 @@ Every field is optional:
 {
   "instance": { "memory_mib": 4096, "vcpus": 2 },
   "admin": { "user": "admin", "password_hash": "SCRAM-SHA-256$4096:..." },
-  "parameters": { "max_connections": 200, "work_mem": "8MB" }
+  "parameters": { "max_connections": 200, "work_mem": "8MB" },
+  "backup": {
+    "location": "s3://bucket/prefix",
+    "environment": { "AWS_REGION": "...", "AWS_ACCESS_KEY_ID": "...", "AWS_SECRET_ACCESS_KEY": "..." }
+  }
 }
 ```
 
 `instance` overrides what the agent detects (the cgroup's memory limit, the CPUs it may
-use). `parameters` is the customer's *whole* set. `apply-parameters` changes them until
+use). `backup.location` is an `s3://` URL or the absolute path of a directory;
+`environment` holds WAL-G's other settings. `parameters` is the customer's *whole* set. `apply-parameters` changes them until
 the next `run`, which takes the file's again.
 
 The image sets `ORIGIN_DB_ENGINE=postgresql` and `ORIGIN_DB_ENGINE_MAJOR`: the image

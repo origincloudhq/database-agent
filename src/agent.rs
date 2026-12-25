@@ -10,6 +10,7 @@ use crate::postgres::PostgresEngine;
 use crate::scram::ScramVerifier;
 use crate::settings::Settings;
 use crate::signals::Signals;
+use crate::walg;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -49,6 +50,14 @@ pub fn run(settings: &Settings, signals: &Signals) -> Result<i32> {
     let started = (|| -> Result<()> {
         engine.initialize()?;
         engine.apply_parameters(&config.parameter_texts())?;
+        // Before the engine accepts writes: a broken backup path shows at once.
+        // It is reported and the engine starts: a database that is down helps no one.
+        if let Some(backup) = &config.backup {
+            match walg::check(settings, backup) {
+                Ok(()) => log::info("the backup location takes uploads"),
+                Err(e) => log::info(&format!("the check of the backup location failed: {e}")),
+            }
+        }
         engine.start()?;
         if let Some((_, hash)) = &admin {
             log::step("admin");
@@ -66,14 +75,14 @@ pub fn run(settings: &Settings, signals: &Signals) -> Result<i32> {
         }
     }
 
-    let mut last_hash: Option<ScramVerifier> = admin.map(|(_, h)| h);
+    let mut last_admin = admin;
     loop {
         if signals.stop_requested() {
             return finish(&mut engine);
         }
         if signals.take_reload() {
-            match reload(settings, &mut engine, &last_hash) {
-                Ok(h) => last_hash = h,
+            match reload(settings, &mut engine, &last_admin) {
+                Ok(a) => last_admin = a,
                 Err(e) => log::info(&format!(
                     "reading the configuration again failed, the engine keeps what it has: {e}"
                 )),
@@ -98,22 +107,23 @@ fn finish(engine: &mut PostgresEngine) -> Result<i32> {
 fn reload(
     settings: &Settings,
     engine: &mut PostgresEngine,
-    last: &Option<ScramVerifier>,
-) -> Result<Option<ScramVerifier>> {
+    last: &Option<(String, ScramVerifier)>,
+) -> Result<Option<(String, ScramVerifier)>> {
     let config = Config::load(&settings.config_path)?;
     let outcome = engine.apply_parameters(&config.parameter_texts())?;
     log::info(&format!(
         "parameters: reloaded {:?}, restart required {:?}",
         outcome.reloaded, outcome.restart_required
     ));
-    let hash = config.admin_hash()?.map(|(_, h)| h);
-    if let Some(h) = &hash
-        && last.as_ref() != Some(h)
+    let admin = config.admin_hash()?;
+    if let Some((user, hash)) = &admin
+        && last != &admin
     {
-        engine.set_admin_hash(h)?;
+        engine.set_admin_user(user);
+        engine.set_admin_hash(hash)?;
         log::info("the admin password hash was set");
     }
-    Ok(hash.or_else(|| last.clone()))
+    Ok(admin.or_else(|| last.clone()))
 }
 
 /// As process 1 the agent is the parent of everything its children leave behind.

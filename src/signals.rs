@@ -15,7 +15,9 @@ pub struct Signals {
 impl Signals {
     /// Blocks the signals in the calling thread, which must be the first one
     /// (threads started later inherit the mask), and starts the thread that
-    /// waits for them. Programs the agent starts get a clean mask from std.
+    /// waits for them. Programs the agent starts inherit the mask: PostgreSQL's
+    /// unblock what they need, and one that overruns is ended with `SIGKILL`,
+    /// which no mask holds back.
     pub fn install() -> Self {
         let signals = Self::default();
         // SAFETY: sigset operations on a local set; the mask is set before any
