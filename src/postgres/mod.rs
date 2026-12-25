@@ -64,7 +64,7 @@ fn validate_admin_user(user: &str) -> Result<()> {
     {
         // Without the name: what was put there by mistake may be a secret.
         return Err(Error::Invalid(
-            "admin.user cannot be the admin user's name".into(),
+            "admin.user is not a name the admin can have".into(),
         ));
     }
     Ok(())
@@ -657,7 +657,8 @@ impl Engine for PostgresEngine {
                 )?;
                 Ok(Status {
                     state: RunState::Running,
-                    version: Some(row[2].clone()),
+                    // Without the package's suffix: "18.7 (Debian 18.7-1...)".
+                    version: row[2].split_whitespace().next().map(str::to_owned),
                     role: Some(if row[0] == "t" {
                         Role::Standby
                     } else {

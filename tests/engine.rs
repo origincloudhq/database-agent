@@ -37,6 +37,7 @@ fn initializes_starts_and_reports_status() {
             .starts_with(&major().to_string()),
         "{s}"
     );
+    assert!(!s["version"].as_str().unwrap().contains(' '), "{s}");
     assert!(s["log_position"].as_str().unwrap().contains('/'));
 
     // The agent's defaults, the customer's parameters over them, and the limit of the container OS.
@@ -555,8 +556,7 @@ fn what_would_keep_the_engine_from_starting_is_refused() {
         )
     };
     // Accepted, and needing a restart: the engine starts with it.
-    let accepted =
-        r#"{"max_connections":10,"superuser_reserved_connections":4,"shared_buffers":"300MB"}"#;
+    let accepted = r#"{"max_connections":10,"reserved_connections":4,"shared_buffers":"300MB"}"#;
     let c = Container::run(&Options {
         config: &config("{}"),
         env: &[],
@@ -583,6 +583,10 @@ fn what_would_keep_the_engine_from_starting_is_refused() {
         r#"{"shared_buffers":"2GB"}"#,
         r#"{"pre_auth_delay":"30s"}"#,
         r#"{"post_auth_delay":"30s"}"#,
+        r#"{"fsync":"off"}"#,
+        r#"{"full_page_writes":"off"}"#,
+        r#"{"data_sync_retry":"on"}"#,
+        r#"{"superuser_reserved_connections":0}"#,
         r#"{"max_connections":100000}"#,
     ];
     for bad in refused {
@@ -640,4 +644,60 @@ fn an_engine_that_answers_no_one_still_takes_up_a_change() {
     std::thread::sleep(std::time::Duration::from_secs(1));
     let status = c.agent(&["status"], None);
     assert!(status.stdout.contains("running"), "{}", status.stdout);
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn the_agent_keeps_its_connections_when_the_customers_take_all_theirs() {
+    let c = Container::run(&Options {
+        config: &config_with(HASH_A, r#"{"max_connections":10}"#),
+        env: &[],
+    });
+    c.wait_runs(1);
+    let env = format!("PGPASSWORD={PASSWORD_A}");
+    let psql = format!("/usr/lib/postgresql/{}/bin/psql", major());
+    for _ in 0..10 {
+        let held = docker(&[
+            "exec",
+            "-d",
+            "-e",
+            &env,
+            &c.name,
+            &psql,
+            "-h",
+            "127.0.0.1",
+            "-U",
+            "admin",
+            "-d",
+            "postgres",
+            "-c",
+            "SELECT pg_sleep(600)",
+        ]);
+        assert!(held.ok, "{}", held.stderr);
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let out = c.admin_sql(PASSWORD_A, "SELECT 1");
+        if out
+            .stderr
+            .contains("remaining connection slots are reserved")
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the slots did not fill: {}{}",
+            out.stdout,
+            out.stderr
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    assert_eq!(status(&c)["state"], "running");
+    assert!(c.stop().as_secs() < 25);
+    let log = c.logs();
+    assert!(log.contains("the engine shut down cleanly"), "{log}");
+    assert!(
+        !log.contains("the checkpoint before the stop failed"),
+        "{log}"
+    );
 }

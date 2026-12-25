@@ -70,7 +70,13 @@ later issue; until then a configuration file and a few commands drive it.
   load code or run commands (`session_preload_libraries`, `dynamic_library_path`,
   `ssl_passphrase_command` and the like), PostgreSQL's developer options (among them
   `pre_auth_delay`), nor those that ask the machine for what it may
-  not have (`huge_pages`, `io_method`). The list is in `src/postgres/params.rs`.
+  not have (`huge_pages`, `io_method`). Nor can what keeps a crash recoverable (`fsync`,
+  `full_page_writes`, `data_sync_retry`), or `superuser_reserved_connections`: the
+  agent's own sessions use those slots when the customer's have taken all others. The
+  list is in `src/postgres/params.rs`.
+  Parameters are checked when they change. After a move to a smaller instance, one
+  accepted before, such as a large `shared_buffers`, can keep the engine from starting
+  until it is changed.
 - **Checks the backup location at the start.** With a `backup` in the configuration, it
   uploads one small object with WAL-G (`origin-database-agent/start-up-check`) before the
   engine accepts writes. A failure is logged and the engine starts all the same. Every

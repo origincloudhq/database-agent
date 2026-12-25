@@ -8,6 +8,8 @@ use crate::error::{Error, Result};
 /// worked around, belong to features that come with their own issues, or load
 /// code and run commands, which can lock everyone out, the agent included, or
 /// ask the machine for what it may not have, so that the engine cannot start.
+/// Also what keeps a crash recoverable (`fsync` and the like), and the
+/// connections kept for the superuser, which the agent's own sessions need.
 const RESERVED: &[&str] = &[
     "archive_cleanup_command",
     "archive_command",
@@ -17,10 +19,13 @@ const RESERVED: &[&str] = &[
     "cluster_name",
     "config_file",
     "data_directory",
+    "data_sync_retry",
     "dynamic_library_path",
     "dynamic_shared_memory_type",
     "extension_control_path",
     "external_pid_file",
+    "fsync",
+    "full_page_writes",
     "hba_file",
     "hosts_file",
     "hot_standby",
@@ -68,6 +73,7 @@ const RESERVED: &[&str] = &[
     "ssl_key_file",
     "ssl_passphrase_command",
     "summarize_wal",
+    "superuser_reserved_connections",
     "sync_replication_slots",
     "synchronized_standby_slots",
     "synchronous_standby_names",
@@ -228,6 +234,10 @@ mod tests {
             "ssl_passphrase_command",
             "pre_auth_delay",
             "post_auth_delay",
+            "fsync",
+            "full_page_writes",
+            "data_sync_retry",
+            "superuser_reserved_connections",
         ] {
             assert!(validate(&p(&[(bad, "x")])).is_err(), "{bad}");
         }
