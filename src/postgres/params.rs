@@ -2,142 +2,72 @@
 
 use crate::engine::Parameters;
 use crate::error::{Error, Result};
+use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
 
-/// Parameters the agent decides. The customer cannot set them: they keep the
-/// engine reachable only where it should be, keep the images' known limits
-/// worked around, belong to features that come with their own issues, or load
-/// code and run commands, which can lock everyone out, the agent included, or
-/// ask the machine for what it may not have, so that the engine cannot start.
-/// Also what keeps a crash recoverable (`fsync` and the like), and the
-/// connections kept for the superuser, which the agent's own sessions need.
-const RESERVED: &[&str] = &[
-    "archive_cleanup_command",
-    "archive_command",
-    "archive_library",
-    "archive_mode",
-    "archive_timeout",
-    "cluster_name",
-    "config_file",
-    "data_directory",
-    "data_sync_retry",
-    "dynamic_library_path",
-    "dynamic_shared_memory_type",
-    "extension_control_path",
-    "external_pid_file",
-    "fsync",
-    "full_page_writes",
-    "hba_file",
-    "hosts_file",
-    "hot_standby",
-    "huge_page_size",
-    "huge_pages",
-    "ident_file",
-    "include",
-    "include_dir",
-    "include_if_exists",
-    "io_method",
-    "jit_provider",
-    "listen_addresses",
-    "local_preload_libraries",
-    "log_destination",
-    "log_directory",
-    "log_filename",
-    "logging_collector",
-    "max_replication_slots",
-    "max_slot_wal_keep_size",
-    "max_wal_senders",
-    "oauth_validator_libraries",
-    "output_plugin_libraries",
-    "password_encryption",
-    "port",
-    "primary_conninfo",
-    "primary_slot_name",
-    "recovery_end_command",
-    "recovery_min_apply_delay",
-    "recovery_target",
-    "recovery_target_action",
-    "recovery_target_inclusive",
-    "recovery_target_lsn",
-    "recovery_target_name",
-    "recovery_target_time",
-    "recovery_target_timeline",
-    "recovery_target_xid",
-    "restore_command",
-    "session_preload_libraries",
-    "shared_memory_type",
-    "shared_preload_libraries",
-    "ssl",
-    "ssl_ca_file",
-    "ssl_cert_file",
-    "ssl_crl_file",
-    "ssl_key_file",
-    "ssl_passphrase_command",
-    "summarize_wal",
-    "superuser_reserved_connections",
-    "sync_replication_slots",
-    "synchronized_standby_slots",
-    "synchronous_standby_names",
-    "unix_socket_directories",
-    "unix_socket_group",
-    "unix_socket_permissions",
-    "wal_keep_size",
-    "wal_level",
+/// The customer's parameters of each major version, from the files the image
+/// ships: names, each with the context `pg_settings` gives it (`postmaster`
+/// takes effect after a restart, the others through a reload). Every other name
+/// is refused. A parameter is added only after PostgreSQL's documentation says
+/// what it can break (README, "The parameter allowlist").
+const ALLOWLISTS: &[(u32, &str)] = &[
+    (18, include_str!("../../images/parameters-18.json")),
+    (19, include_str!("../../images/parameters-19.json")),
 ];
 
-/// PostgreSQL's developer options, all of them: they are for debugging the
-/// server itself, and some delay every connection or damage data.
-const DEVELOPER_OPTIONS: &[&str] = &[
-    "allow_in_place_tablespaces",
-    "allow_system_table_mods",
-    "backtrace_functions",
-    "composite_type_mismatch",
-    "debug_discard_caches",
-    "debug_io_direct",
-    "debug_logical_replication_streaming",
-    "debug_parallel_query",
-    "ignore_checksum_failure",
-    "ignore_invalid_pages",
-    "ignore_system_indexes",
-    "jit_debugging_support",
-    "jit_dump_bitcode",
-    "jit_expressions",
-    "jit_profiling_support",
-    "jit_tuple_deforming",
-    "post_auth_delay",
-    "pre_auth_delay",
-    "remove_temp_files_after_crash",
-    "send_abort_for_crash",
-    "send_abort_for_kill",
-    "trace_connection_negotiation",
-    "trace_notify",
-    "trace_sort",
-    "wal_consistency_checking",
-    "zero_damaged_pages",
-];
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AllowlistFile {
+    major: u32,
+    parameters: BTreeMap<String, String>,
+}
 
-pub fn validate(parameters: &Parameters) -> Result<()> {
-    for (name, value) in parameters {
-        let valid_name = !name.is_empty()
-            && name.len() <= 63
-            && name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.'));
-        if !valid_name {
-            return Err(Error::Invalid(format!("{name:?} is not a parameter name")));
+pub struct Allowlist {
+    major: u32,
+    names: BTreeSet<String>,
+}
+
+impl Allowlist {
+    pub fn of(major: u32) -> Result<Self> {
+        let refused = |why: String| {
+            Error::Config(format!(
+                "the parameter allowlist of PostgreSQL {major}: {why}"
+            ))
+        };
+        let (_, text) = ALLOWLISTS
+            .iter()
+            .find(|(m, _)| *m == major)
+            .ok_or_else(|| refused("there is none".into()))?;
+        let file: AllowlistFile = serde_json::from_str(text).map_err(|e| refused(e.to_string()))?;
+        if file.major != major {
+            return Err(refused(format!("its file is of version {}", file.major)));
         }
-        if RESERVED.contains(&name.as_str()) || DEVELOPER_OPTIONS.contains(&name.as_str()) {
-            return Err(Error::Invalid(format!(
-                "{name} is set by the agent and cannot be changed"
-            )));
-        }
-        if value.chars().any(char::is_control) {
-            return Err(Error::Invalid(format!(
-                "the value of {name} holds a control character"
-            )));
-        }
+        Ok(Self {
+            major,
+            names: file.parameters.into_keys().collect(),
+        })
     }
-    Ok(())
+
+    pub fn allows(&self, name: &str) -> bool {
+        self.names.contains(name)
+    }
+
+    pub fn validate(&self, parameters: &Parameters) -> Result<()> {
+        for (name, value) in parameters {
+            if !self.allows(name) {
+                return Err(Error::Invalid(format!(
+                    "{name:?} is not on the allowlist of parameters for PostgreSQL {}",
+                    self.major
+                )));
+            }
+            if value.chars().any(char::is_control) {
+                return Err(Error::Invalid(format!(
+                    "the value of {name} holds a control character"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A value as a quoted string of the configuration file: a quote is doubled,
@@ -214,37 +144,78 @@ mod tests {
         assert_eq!(parse(&render(&params)), params);
     }
 
+    fn refused(major: u32, name: &str) -> String {
+        Allowlist::of(major)
+            .unwrap()
+            .validate(&p(&[(name, "1")]))
+            .unwrap_err()
+            .to_string()
+    }
+
     #[test]
-    fn rejects_the_agents_own_parameters_and_bad_names() {
-        assert!(
-            validate(&p(&[
-                ("max_connections", "200"),
-                ("pg_stat_statements.max", "5000")
-            ]))
-            .is_ok()
-        );
-        for bad in [
-            "listen_addresses",
-            "shared_preload_libraries",
-            "dynamic_shared_memory_type",
-            "include_dir",
-            "session_preload_libraries",
-            "local_preload_libraries",
-            "dynamic_library_path",
-            "ssl_passphrase_command",
-            "pre_auth_delay",
-            "post_auth_delay",
-            "fsync",
-            "full_page_writes",
-            "data_sync_retry",
-            "superuser_reserved_connections",
-        ] {
-            assert!(validate(&p(&[(bad, "x")])).is_err(), "{bad}");
+    fn only_allowlisted_names_are_accepted() {
+        for major in [18, 19] {
+            let list = Allowlist::of(major).unwrap();
+            assert!(
+                list.validate(&p(&[
+                    ("max_connections", "200"),
+                    ("pg_stat_statements.max", "5000")
+                ]))
+                .is_ok()
+            );
+            for bad in [
+                // The agent's own, and what a denylist once had to name.
+                "listen_addresses",
+                "shared_preload_libraries",
+                "superuser_reserved_connections",
+                "fsync",
+                "full_page_writes",
+                "pre_auth_delay",
+                "log_transaction_sample_rate",
+                "debug_print_parse",
+                // Unknown, and not names at all.
+                "no_such_parameter",
+                "pg_stat_statements.nope",
+                "",
+                "Work_mem",
+                "a\nb",
+            ] {
+                let e = refused(major, bad);
+                assert!(e.contains(&format!("{bad:?}")), "{e}");
+                assert!(e.contains("allowlist"), "{e}");
+            }
+            let value = list.validate(&p(&[("work_mem", "1\n2")]));
+            assert!(value.is_err());
         }
-        for bad in ["", "Max", "a b", "a;b", "1abc", "x'y"] {
-            assert!(validate(&p(&[(bad, "x")])).is_err(), "{bad}");
+    }
+
+    #[test]
+    fn each_major_has_its_own_list() {
+        let new = p(&[("log_autoanalyze_min_duration", "1s")]);
+        assert!(Allowlist::of(19).unwrap().validate(&new).is_ok());
+        assert!(refused(18, "log_autoanalyze_min_duration").contains("PostgreSQL 18"));
+        assert!(Allowlist::of(17).is_err());
+    }
+
+    /// Nothing on a list may make the server write statements with their values
+    /// to its log.
+    #[test]
+    fn no_list_holds_statement_logging() {
+        for major in [18, 19] {
+            let list = Allowlist::of(major).unwrap();
+            for name in [
+                "log_statement",
+                "log_min_duration_statement",
+                "log_min_duration_sample",
+                "log_statement_sample_rate",
+                "log_min_error_statement",
+                "log_parameter_max_length",
+                "log_parameter_max_length_on_error",
+                "debug_print_plan",
+            ] {
+                assert!(!list.allows(name), "{major}: {name}");
+            }
         }
-        assert!(validate(&p(&[("work_mem", "1\n2")])).is_err());
     }
 
     #[test]

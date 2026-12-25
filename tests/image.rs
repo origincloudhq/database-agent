@@ -62,6 +62,44 @@ fn only_the_allowlisted_extensions_are_installed() {
 
 #[test]
 #[ignore = "needs Docker and the built image"]
+fn the_parameter_allowlist_names_the_engines_parameters() {
+    let major = major();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("images/parameters-{major}.json"));
+    let ours = std::fs::read_to_string(path).unwrap();
+    let c = Container::run(&Options {
+        config: &config_with(HASH_A, "{}"),
+        env: &[],
+    });
+    c.wait_runs(1);
+    let shipped = docker(&[
+        "exec",
+        &c.name,
+        "cat",
+        &format!("/usr/share/origin-database-agent/parameters-{major}.json"),
+    ]);
+    assert!(shipped.ok, "{}", shipped.stderr);
+    assert_eq!(shipped.stdout, ours);
+
+    let out = c.superuser_sql("SELECT name || ' ' || context FROM pg_settings");
+    assert!(out.ok, "{}", out.stderr);
+    let engine: std::collections::BTreeMap<_, _> = out
+        .stdout
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .collect();
+    let list: serde_json::Value = serde_json::from_str(&ours).unwrap();
+    for (name, context) in list["parameters"].as_object().unwrap() {
+        assert_eq!(
+            engine.get(name.as_str()).copied(),
+            context.as_str(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs Docker and the built image"]
 fn pgvector_and_postgis_work() {
     let c = Container::run(&Options {
         config: &config_with(HASH_A, "{}"),

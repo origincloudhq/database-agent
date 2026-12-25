@@ -315,11 +315,25 @@ impl PostgresEngine {
         }
         files::write_atomic(&conf_d.join("10-defaults.conf"), &text)?;
 
-        let user = conf_d.join("20-parameters.conf");
-        if !user.exists() {
-            files::write_atomic(&user, &params::render(&Parameters::new()))?;
-        }
-        Ok(())
+        self.write_user_parameters()
+    }
+
+    /// Makes the file of the customer's parameters if there is none, and drops
+    /// from it what is not on the allowlist: the engine never starts with such a
+    /// parameter, whoever accepted it.
+    fn write_user_parameters(&self) -> Result<()> {
+        let allowlist = params::Allowlist::of(self.settings.major)?;
+        let mut parameters = self.read_user_parameters()?;
+        parameters.retain(|name, _| {
+            let allowed = allowlist.allows(name);
+            if !allowed {
+                log::info(&format!(
+                    "the parameter {name:?} is not on the allowlist: it is removed"
+                ));
+            }
+            allowed
+        });
+        files::write_atomic(&self.user_parameters_path(), &params::render(&parameters))
     }
 
     fn user_parameters_path(&self) -> PathBuf {
@@ -614,7 +628,7 @@ impl Engine for PostgresEngine {
     }
 
     fn apply_parameters(&mut self, parameters: &Parameters) -> Result<ApplyOutcome> {
-        params::validate(parameters)?;
+        params::Allowlist::of(self.settings.major)?.validate(parameters)?;
         let old = self.read_user_parameters()?;
         let changed = params::changed(&old, parameters);
         if changed.is_empty() {
