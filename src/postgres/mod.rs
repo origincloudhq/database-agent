@@ -38,6 +38,20 @@ const SQL_TIMEOUT: Duration = Duration::from_secs(30);
 /// The extensions created in every database, and so in every new one.
 const PRELOADED_EXTENSIONS: &[&str] = &["pg_stat_statements"];
 
+/// The message of the line the engine refused with, without its time and process id.
+fn refusal(stderr: &str) -> String {
+    let lines = || stderr.lines().filter(|l| !l.trim().is_empty());
+    let line = lines()
+        .find(|l| l.contains("FATAL:") || l.contains("ERROR:"))
+        .or_else(|| lines().next())
+        .unwrap_or("the engine refused the configuration");
+    let message = ["FATAL:", "ERROR:", "LOG:"]
+        .iter()
+        .find_map(|level| line.split_once(level))
+        .map_or(line, |(_, message)| message);
+    message.trim().to_owned()
+}
+
 /// The server's own roles are not the admin's to be. A longer name than 63
 /// bytes would be cut short by the server, and `$` could end the `DO` block the
 /// role is made in.
@@ -48,7 +62,10 @@ fn validate_admin_user(user: &str) -> Result<()> {
         || user.starts_with("pg_")
         || user.chars().any(|c| c == '$' || c.is_control())
     {
-        return Err(Error::Invalid(format!("{user:?} cannot be the admin user")));
+        // Without the name: what was put there by mistake may be a secret.
+        return Err(Error::Invalid(
+            "admin.user cannot be the admin user's name".into(),
+        ));
     }
     Ok(())
 }
@@ -402,14 +419,7 @@ impl PostgresEngine {
                 Error::Engine(format!("postgres -C {name} did not answer with a number"))
             });
         }
-        let reason = out
-            .stderr
-            .lines()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("the engine refused the configuration");
-        Err(Error::Invalid(
-            reason.trim().trim_start_matches("FATAL:").trim().to_owned(),
-        ))
+        Err(Error::Invalid(refusal(&out.stderr)))
     }
 
     fn wait_exit(child: &mut Child, limit: Duration) -> Result<Option<std::process::ExitStatus>> {
@@ -437,6 +447,7 @@ impl Engine for PostgresEngine {
         let version_dir = self.version_dir();
         fs::create_dir_all(&version_dir)
             .map_err(Error::io(format!("create {}", version_dir.display())))?;
+        files::sync_dir(&self.settings.data_root).map_err(Error::io("sync the data root"))?;
 
         let data = self.data_dir();
         let pg_version = data.join("PG_VERSION");
@@ -671,6 +682,14 @@ impl PostgresEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_is_the_message_alone() {
+        let stderr = "2026-01-01 00:00:00 UTC [7] LOG:  skipping missing file\n\
+                      2026-01-01 00:00:00 UTC [7] FATAL:  invalid value\n";
+        assert_eq!(refusal(stderr), "invalid value");
+        assert_eq!(refusal("postgres: oh no\n"), "postgres: oh no");
+    }
 
     #[test]
     fn admin_names() {

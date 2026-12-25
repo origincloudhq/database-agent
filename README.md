@@ -147,8 +147,10 @@ selects the engine. Paths, the user and the grace period have defaults
 - **Three layers**: Debian's, the packages', the agent's with WAL-G. The container OS
   needs container-supervisor 0.2.1 or later for more.
 - **Reproducible.** Every input is pinned (`images/versions.env`): the base image by
-  digest, the Debian packages by a snapshot of the archive, PostgreSQL's packages by
-  version, WAL-G and the signing key by checksum, the agent by `Cargo.lock` and the
+  digest, the Debian packages by a snapshot of the archive, every package from
+  PostgreSQL's repository by its version (`images/pgdg-<major>.lock`; the build fails on
+  any other) and taken from its archive, which keeps old versions, WAL-G and the signing
+  key by checksum, the agent by `Cargo.lock` and the
   compiler of `rust-toolchain.toml`. Timestamps are those of the commit. CI builds each
   image twice and fails unless the digests are the same.
 - **An SBOM and provenance** are attached to every published image.

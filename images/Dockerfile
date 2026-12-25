@@ -31,15 +31,12 @@ COPY --chmod=0755 dist/origin-database-agent /usr/local/bin/origin-database-agen
 
 FROM ${BASE_IMAGE}
 ARG PG_MAJOR
-ARG PG_VERSION
-ARG PGVECTOR_VERSION
-ARG POSTGIS_VERSION
 ARG PGDG_COMPONENTS
 ARG SNAPSHOT
 ARG SOURCE_DATE_EPOCH
 
 RUN --mount=type=bind,from=pgdg-key,source=/pgdg.asc,target=/pgdg.asc \
-    --mount=type=bind,source=images/extensions.allowlist,target=/extensions.allowlist \
+    --mount=type=bind,source=images,target=/images \
     set -eux; \
     export DEBIAN_FRONTEND=noninteractive; \
     # The Debian packages come from one day's snapshot of the archive.
@@ -63,10 +60,12 @@ RUN --mount=type=bind,from=pgdg-key,source=/pgdg.asc,target=/pgdg.asc \
     # PostgreSQL's packages, whose key was checked against its checksum above.
     # ADD leaves the file readable by root only, and apt verifies as its own user.
     install -m 0644 /pgdg.asc /usr/share/keyrings/pgdg.asc; \
+    # The archive, which keeps the versions the repository has moved on from.
+    pgdg=https://apt-archive.postgresql.org/pub/repos/apt; \
     printf '%s\n' \
       'Types: deb' \
-      'URIs: https://apt.postgresql.org/pub/repos/apt' \
-      'Suites: trixie-pgdg' \
+      "URIs: ${pgdg}" \
+      'Suites: trixie-pgdg-archive' \
       "Components: ${PGDG_COMPONENTS}" \
       'Signed-By: /usr/share/keyrings/pgdg.asc' \
       > /etc/apt/sources.list.d/pgdg.sources; \
@@ -76,12 +75,14 @@ RUN --mount=type=bind,from=pgdg-key,source=/pgdg.asc,target=/pgdg.asc \
     useradd --system --uid 999 --gid 999 --home-dir /var/lib/postgresql --no-create-home --shell /usr/sbin/nologin postgres; \
     mkdir -p /etc/postgresql-common; \
     echo 'create_main_cluster = false' > /etc/postgresql-common/createcluster.conf; \
-    apt-get install -y --no-install-recommends \
-      "postgresql-${PG_MAJOR}=${PG_VERSION}" \
-      "postgresql-client-${PG_MAJOR}=${PG_VERSION}" \
-      "postgresql-${PG_MAJOR}-pgvector=${PGVECTOR_VERSION}" \
-      "postgresql-${PG_MAJOR}-postgis-3=${POSTGIS_VERSION}" \
-      "postgresql-${PG_MAJOR}-postgis-3-scripts=${POSTGIS_VERSION}"; \
+    # Exactly the packages of the lock file come from there, dependencies included:
+    # one that is not pinned would differ from one day's build to the next.
+    grep -v '^#' "/images/pgdg-${PG_MAJOR}.lock" | LC_ALL=C sort > /tmp/pinned; \
+    apt-get install -y --no-install-recommends --print-uris $(cat /tmp/pinned) > /tmp/uris; \
+    sed -n "s|^'${pgdg}/[^']*' \([^_]*\)_\([^_]*\)_.*|\1=\2|p" /tmp/uris | sed 's/%3a/:/g' | LC_ALL=C sort > /tmp/taken; \
+    diff /tmp/pinned /tmp/taken || { echo "images/pgdg-${PG_MAJOR}.lock (<) is not what the build takes from PostgreSQL's repository (>)" >&2; exit 1; }; \
+    apt-get install -y --no-install-recommends $(cat /tmp/pinned); \
+    rm /tmp/pinned /tmp/uris /tmp/taken; \
     ext_dir="/usr/share/postgresql/${PG_MAJOR}/extension"; \
     # PostGIS ships <name>-3.control, and links <name>.control to it. Each extension keeps one file, under its own name.
     for versioned in "${ext_dir}"/*-3.control; do \
@@ -89,7 +90,7 @@ RUN --mount=type=bind,from=pgdg-key,source=/pgdg.asc,target=/pgdg.asc \
       rm "${versioned}"; \
     done; \
     # Only the allowlisted extensions: the others' files are removed.
-    grep -v '^#' /extensions.allowlist | sort > /tmp/allowed; \
+    grep -v '^#' /images/extensions.allowlist | sort > /tmp/allowed; \
     for control in "${ext_dir}"/*.control; do \
       name="$(basename "${control}" .control)"; \
       if ! grep -qx "${name}" /tmp/allowed; then \

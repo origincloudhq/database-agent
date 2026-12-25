@@ -27,9 +27,6 @@ case "${MAJOR}" in 18 | 19) ;; *) fail "no engine image for PostgreSQL ${MAJOR}"
 
 # shellcheck source=/dev/null
 source "${ROOT}/images/versions.env"
-version_var="PG${MAJOR}_VERSION"
-readonly PG_VERSION="${!version_var}"
-
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "${ROOT}" log -1 --format=%ct)}"
 export SOURCE_DATE_EPOCH
 
@@ -72,9 +69,6 @@ docker buildx build \
   --no-cache "${attestations[@]}" "${metadata[@]}" \
   --build-arg "BASE_IMAGE=${BASE_IMAGE}" \
   --build-arg "PG_MAJOR=${MAJOR}" \
-  --build-arg "PG_VERSION=${PG_VERSION}" \
-  --build-arg "PGVECTOR_VERSION=${PGVECTOR_VERSION}" \
-  --build-arg "POSTGIS_VERSION=${POSTGIS_VERSION}" \
   --build-arg "PGDG_COMPONENTS=${PGDG_COMPONENTS}" \
   --build-arg "PGDG_KEY_SHA256=${PGDG_KEY_SHA256}" \
   --build-arg "SNAPSHOT=${SNAPSHOT}" \
