@@ -1,0 +1,115 @@
+//! What an engine image holds. Needs Docker and the built image:
+//! `ORIGIN_DB_TEST_IMAGE=<image> cargo test --test image -- --ignored`.
+
+mod common;
+
+use common::*;
+use std::collections::BTreeSet;
+
+fn allowlist() -> BTreeSet<String> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("images/extensions.allowlist");
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+#[ignore = "needs Docker and the built image"]
+fn only_the_allowlisted_extensions_are_installed() {
+    let c = Container::run(&Options {
+        config: &config_with(HASH_A, "{}"),
+        env: &[],
+    });
+    c.wait_runs(1);
+    let out = c.superuser_sql("SELECT name || ' ' || (SELECT bool_and(trusted) FROM pg_available_extension_versions v WHERE v.name = e.name) FROM pg_available_extensions e ORDER BY name");
+    assert!(out.ok, "{}", out.stderr);
+    let allowed = allowlist();
+    let mut found = BTreeSet::new();
+    // Not trusted: the extensions of the allowlist that need a superuser.
+    let needs_superuser = |n: &str| {
+        n == "pg_stat_statements"
+            || n == "vector"
+            || n.starts_with("postgis")
+            || n.starts_with("address_standardizer")
+    };
+    for line in out.stdout.lines() {
+        let (name, trusted) = line.split_once(' ').unwrap();
+        assert!(
+            allowed.contains(name),
+            "{name} is installed and is not in images/extensions.allowlist"
+        );
+        assert!(
+            trusted == "t" || needs_superuser(name),
+            "{name} needs a superuser, so it is not an extension a customer can create"
+        );
+        found.insert(name.to_owned());
+    }
+    for must in [
+        "plpgsql",
+        "pg_stat_statements",
+        "pg_trgm",
+        "pgcrypto",
+        "vector",
+        "postgis",
+    ] {
+        assert!(found.contains(must), "{must} is not installed");
+    }
+}
+
+#[test]
+#[ignore = "needs Docker and the built image"]
+fn pgvector_and_postgis_work() {
+    let c = Container::run(&Options {
+        config: &config_with(HASH_A, "{}"),
+        env: &[],
+    });
+    c.wait_runs(1);
+    let out = c.superuser_sql(
+        "CREATE EXTENSION vector; CREATE EXTENSION postgis; \
+         SELECT '[1,2,3]'::vector <-> '[1,2,4]'::vector; \
+         SELECT ST_AsText(ST_Point(1, 2))",
+    );
+    assert!(out.ok, "{}", out.stderr);
+    assert_eq!(out.stdout.lines().collect::<Vec<_>>(), ["1", "POINT(1 2)"]);
+}
+
+#[test]
+#[ignore = "needs Docker and the built image"]
+fn the_image_has_the_agent_and_wal_g_and_few_layers() {
+    let image = image();
+    let walg = docker(&["run", "--rm", "--entrypoint", "wal-g", &image, "--version"]);
+    assert!(walg.ok, "{}", walg.stderr);
+    assert!(walg.stdout.contains("wal-g"), "{}", walg.stdout);
+    let agent = docker(&["run", "--rm", &image, "version"]);
+    assert!(
+        agent.ok && agent.stdout.starts_with("origin-database-agent "),
+        "{}",
+        agent.stderr
+    );
+    // The container OS needs container-supervisor 0.2.1 or later for more than three.
+    let layers = docker(&[
+        "image",
+        "inspect",
+        "--format",
+        "{{len .RootFS.Layers}}",
+        &image,
+    ]);
+    let n: u32 = layers.stdout.trim().parse().unwrap();
+    assert!(n <= 3, "{n} layers");
+    let env = docker(&[
+        "image",
+        "inspect",
+        "--format",
+        "{{json .Config.Env}}",
+        &image,
+    ]);
+    assert!(
+        env.stdout.contains("ORIGIN_DB_ENGINE=postgresql"),
+        "{}",
+        env.stdout
+    );
+}

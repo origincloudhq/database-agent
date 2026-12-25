@@ -1,0 +1,173 @@
+# origin-database-agent
+
+The agent of Origin Cloud's managed databases, and the engine images it ships in.
+
+A managed database runs on an instance of its own, launched from the container OS
+(`origin-linux-13-container`), whose one container
+[container-supervisor](https://github.com/origincloudhq/container-supervisor) runs.
+That container is an **engine image**: the database engine, a few extensions, the
+backup tool [WAL-G](https://github.com/wal-g/wal-g), and this repository's agent. The
+agent is the container's process 1. It runs the engine and, later, reports to the
+managed database service.
+
+The service and its reconciler are not part of this repository. The agent is, because
+it runs next to customers' data: anyone can read what it does.
+
+## Status
+
+The agent is built in parts. This is the first: the `Engine` interface, its PostgreSQL
+implementation (`initialize`, `start`, `stop`, `apply_parameters`, `set_admin_hash`,
+`status`), and the images for PostgreSQL 18 and 19. The other methods of the interface
+are declared and answer "not implemented yet". How the agent talks to the service is a
+later issue; until then a configuration file and a few commands drive it.
+
+## What the agent does
+
+- **Runs the engine as the container's process 1.** It initializes the data directory,
+  starts PostgreSQL, keeps it running, and reaps what the engine leaves behind. If the
+  engine dies without being asked, the agent exits with a non-zero code, and the
+  supervisor restarts the container: an unplanned stop is an ordinary crash recovery.
+- **Stops the engine itself.** On `SIGTERM` (what the supervisor sends) it writes a
+  checkpoint, so that little is left to write within the grace period, then asks
+  PostgreSQL for a fast shutdown (`SIGINT`): sessions are ended, so an open connection
+  does not hold the stop up. The grace period is 25 seconds
+  (`ORIGIN_DB_STOP_GRACE_SECS`) of the 30 the supervisor gives; if it runs out, the
+  agent asks for an immediate shutdown and the next start recovers.
+- **Initializes repeatably.** The data lives on the volume mounted at
+  `/var/lib/postgresql`, as `<major>/data`. `initdb` works in `<major>/data.initializing`
+  and the finished cluster is *renamed* into `data`, so `data` is a complete cluster or
+  does not exist. The agent can be killed at any step; the next start removes the
+  unfinished cluster and begins again, or finds the cluster and starts it unchanged. It
+  never initializes over a cluster, and refuses a `data` directory that is not one.
+  Everything else (configuration, the admin role, extensions) is written or checked on
+  every start.
+- **Keeps the superuser for itself.** The customer's *admin* user can create roles and
+  databases and read statistics (`CREATEROLE CREATEDB`, member of `pg_monitor`). It is
+  no superuser. The `postgres` superuser is reachable only over the container's local
+  socket (`/run/postgresql`), by the agent's OS user; `pg_hba.conf` rejects it over the
+  network.
+- **Takes the admin password only as a hash.** A SCRAM-SHA-256 verifier
+  (`SCRAM-SHA-256$4096:<salt>$<StoredKey>:<ServerKey>`). Anything else is refused. The
+  hash is never logged: the agent's own sessions turn off statement logging, the logging
+  of failed statements, the activity view and `pg_stat_statements`, and an error of the
+  password statement says nothing of its text. The tests check that no log line and no
+  statistics view holds it, even when the customer asks for `log_statement = all`.
+- **Applies parameters under PostgreSQL's own names** (`max_connections`). It checks them
+  with the engine (`postgres -C`) before they stay, writes them to
+  `conf.d/20-parameters.conf`, reloads, and says which parameters took effect through
+  the reload and which wait for a restart. A refused change leaves the previous file.
+  Parameters the agent decides (`listen_addresses`, `shared_preload_libraries`,
+  `dynamic_shared_memory_type`, the log destination, the settings of replication,
+  archiving and TLS to come) cannot be set.
+- **Derives defaults from the instance.** `shared_buffers` (25% of the memory),
+  `effective_cache_size`, `maintenance_work_mem`, `work_mem`, `max_connections`, the
+  worker and WAL sizes: see `src/postgres/defaults.rs`. The customer's parameters
+  override them.
+
+### Known limits of the container OS, worked around
+
+- `/dev/shm` is 64 MiB: the agent sets `dynamic_shared_memory_type = mmap`. The tests
+  run with a 64 MiB `/dev/shm`.
+- The supervisor's stop signal is `SIGTERM` and its grace period 30 seconds: see above.
+
+## What the agent can reach
+
+- **Files:** the volume at `/var/lib/postgresql` (the only place it writes data), the
+  socket directory `/run/postgresql`, its configuration file, and the engine's programs.
+  It changes the ownership of those two directories, never of what the volume holds.
+- **Privileges:** it starts as root, because the mount point of a new volume belongs to
+  root, creates the two directories, and then becomes the `postgres` user (uid 999) for
+  good: the engine and everything the agent does afterwards are unprivileged.
+- **Network:** none of its own. The engine listens on port 5432 of the host network; the
+  agent talks to it over the local socket only. It makes no outgoing connection.
+- **Processes:** the engine and its tools (`initdb`, `psql`, `pg_isready`, `postgres -C`).
+
+## Running it
+
+`origin-database-agent <command>`; the image's command is `run`.
+
+| Command | |
+| --- | --- |
+| `run` | Runs the engine as process 1. `SIGHUP` reads the configuration again. |
+| `status` | Prints the state, version, role, log position, whether it is in sync, and the parameters that wait for a restart, as JSON. |
+| `apply-parameters <file>` | Makes the JSON object in the file (`-` for stdin) the customer's parameters. Prints what was reloaded and what needs a restart. |
+| `set-admin-hash` | Reads a verifier from stdin and sets it. |
+
+The configuration file is `/etc/origin/database-agent.json` (`ORIGIN_DB_AGENT_CONFIG`).
+Every field is optional:
+
+```json
+{
+  "instance": { "memory_mib": 4096, "vcpus": 2 },
+  "admin": { "user": "admin", "password_hash": "SCRAM-SHA-256$4096:..." },
+  "parameters": { "max_connections": 200, "work_mem": "8MB" }
+}
+```
+
+`instance` overrides what the agent detects (the cgroup's memory limit, the CPUs it may
+use). `parameters` is the customer's *whole* set. `apply-parameters` changes them until
+the next `run`, which takes the file's again.
+
+The image sets `ORIGIN_DB_ENGINE=postgresql` and `ORIGIN_DB_ENGINE_MAJOR`: the image
+selects the engine. Paths, the user and the grace period have defaults
+(`src/settings.rs`).
+
+## The images
+
+`ghcr.io/origincloudhq/database-agent/postgresql-18` and `postgresql-19`:
+
+- Debian 13, PostgreSQL from PostgreSQL's own repository, the agent, and WAL-G.
+- **An extension allowlist** (`images/extensions.allowlist`): PostgreSQL's contrib
+  modules that need no superuser, `pg_stat_statements`, pgvector and PostGIS. The build
+  removes the files of every other extension; the image tests fail if the engine lists
+  one that is not on the list.
+- **Three layers**: Debian's, the packages', the agent's with WAL-G. The container OS
+  needs container-supervisor 0.2.1 or later for more.
+- **Reproducible.** Every input is pinned (`images/versions.env`): the base image by
+  digest, the Debian packages by a snapshot of the archive, PostgreSQL's packages by
+  version, WAL-G and the signing key by checksum, the agent by `Cargo.lock` and the
+  compiler of `rust-toolchain.toml`. Timestamps are those of the commit. CI builds each
+  image twice and fails unless the digests are the same.
+- **An SBOM and provenance** are attached to every published image.
+- **Published by digest.** Tagging `v<version>` runs the *Publish the images* workflow.
+  The digests are in the run's summary and in the release's notes; the service
+  references the images by them, never by tag.
+
+## Building and verifying
+
+You need Rust (the version `rust-toolchain.toml` pins; `rustup` installs it), Docker
+with buildx, and for the tests nothing else.
+
+```sh
+cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test   # no engine needed
+
+release/build.sh dist                  # the agent: static, reproducible
+release/build-image.sh 18 load         # origin-database-agent-postgresql:18 in your Docker
+release/check-reproducible.sh          # the binary, built twice from two paths
+release/check-image-reproducible.sh 18 # the image, built twice
+
+# The tests against the real engine, in containers of the image:
+ORIGIN_DB_TEST_IMAGE=origin-database-agent-postgresql:18 \
+  cargo test --test engine --test image -- --ignored --test-threads=2
+```
+
+The engine tests cover a kill at every step of the first initialization (and in the
+middle of `initdb` and of the start), a stop with an open idle connection (well within
+30 seconds, with no recovery at the next start), parameters (reload, restart, refusal),
+the admin's rights, and that no log line holds the password hash.
+`ORIGIN_DB_AGENT_PAUSE_AT=<step>` is their hook: the agent waits at that step until it is
+killed. No image sets it. To try the agent without an image of ours, set
+`ORIGIN_DB_TEST_IMAGE=postgres:18`, `ORIGIN_DB_TEST_MAJOR=18` and
+`ORIGIN_DB_TEST_AGENT_BIN` to the musl binary; `ORIGIN_DB_TEST_VOLUME_DIR` puts the
+volumes in a directory of the host (a tmpfs one is fast).
+
+**To verify a published image:** build the same commit with `release/build-image.sh <major> oci out.tar`
+and compare the image digest in `out.tar`'s `index.json` with the digest of the manifest
+for `linux/amd64` in the published image's index (`docker buildx imagetools inspect
+<image>@<digest> --raw`). The index also lists the SBOM and the provenance, which carry
+the time they were made, so only the image's own manifest is the same. Read the SBOM with
+`docker buildx imagetools inspect <image>@<digest> --format '{{ json .SBOM }}'`.
+
+## License
+
+Apache-2.0, see [LICENSE](LICENSE).

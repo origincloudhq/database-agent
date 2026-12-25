@@ -1,0 +1,71 @@
+# Publishes the engine images to ghcr.io when a version is tagged (v<version of
+# Cargo.toml>): each with its SBOM and its provenance. The images are referenced
+# by digest, never by tag: the digests are in the run's summary and in the
+# release's notes.
+name: Publish the images
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rust
+        run: rustup toolchain install
+
+      - name: The tag is the version of Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
+          [ "${GITHUB_REF_NAME}" = "v${version}" ] || { echo "::error::${GITHUB_REF_NAME} is not v${version}"; exit 1; }
+
+      - name: Log in to ghcr.io
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "${TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+
+      - name: Build and push
+        env:
+          # The tag is a label for people; the digest is the reference.
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
+        run: |
+          repository="ghcr.io/${GITHUB_REPOSITORY}"
+          for major in 18 19; do
+            export DIGEST_FILE="${RUNNER_TEMP}/digest-${major}.json"
+            release/build-image.sh "${major}" push "${repository}/postgresql-${major}:${TAG}"
+            digest="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["containerimage.digest"])' "${DIGEST_FILE}")"
+            echo "${repository}/postgresql-${major}@${digest}" | tee -a "${RUNNER_TEMP}/digests.txt"
+          done
+          {
+            echo '### Images'
+            echo 'Reference them by digest:'
+            echo '```'
+            cat "${RUNNER_TEMP}/digests.txt"
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Digests in the release's notes
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          {
+            echo 'Images, by digest:'
+            echo
+            echo '```'
+            cat "${RUNNER_TEMP}/digests.txt"
+            echo '```'
+          } > "${RUNNER_TEMP}/notes.md"
+          gh release create "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --title "${GITHUB_REF_NAME}" --notes-file "${RUNNER_TEMP}/notes.md" --verify-tag

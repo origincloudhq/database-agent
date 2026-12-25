@@ -1,0 +1,40 @@
+# The extensions the engine images offer. Only these are installed: the image
+# build removes every other extension's files (images/Dockerfile), and the
+# image tests fail when the engine lists one that is not here.
+#
+# PostgreSQL's own contrib modules that a database owner may create without
+# being a superuser ("trusted"):
+btree_gin
+btree_gist
+citext
+cube
+dict_int
+fuzzystrmatch
+hstore
+intarray
+isn
+lo
+ltree
+pg_trgm
+pgcrypto
+seg
+tablefunc
+tcn
+tsm_system_rows
+tsm_system_time
+unaccent
+uuid-ossp
+# Statistics; the agent creates it in every database.
+pg_stat_statements
+# pgvector
+vector
+# PostGIS, with what it needs
+postgis
+postgis_raster
+postgis_sfcgal
+postgis_topology
+postgis_tiger_geocoder
+address_standardizer
+address_standardizer_data_us
+# The procedural language every database has
+plpgsql

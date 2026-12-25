@@ -1,0 +1,525 @@
+//! The PostgreSQL implementation of `Engine`.
+//!
+//! Layout on the volume, which is mounted at the data root:
+//!
+//! ```text
+//! <data root>/<major>/data/                 the cluster
+//! <data root>/<major>/data.initializing/    initdb's work, until it is complete
+//! ```
+//!
+//! A cluster is only ever *renamed* into `data`, so `data` holds a complete
+//! cluster or does not exist. Everything else the agent writes (configuration,
+//! the admin role, the extensions) is rewritten or checked on every start, so a
+//! kill at any point is made good by the next start.
+
+mod client;
+mod defaults;
+mod files;
+mod params;
+
+use crate::engine::{ApplyOutcome, Engine, Parameters, Role, RunState, Status};
+use crate::error::{Error, Result};
+use crate::instance::Instance;
+use crate::log;
+use crate::scram::ScramVerifier;
+use crate::settings::Settings;
+use client::{Client, Readiness, quote_ident, quote_literal};
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Child, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const SQL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The extensions created in every database, and so in every new one.
+const PRELOADED_EXTENSIONS: &[&str] = &["pg_stat_statements"];
+
+pub struct PostgresEngine {
+    settings: Settings,
+    instance: Instance,
+    admin_user: String,
+    child: Option<Child>,
+    /// Set when the agent was asked to stop: waits end early.
+    interrupt: Arc<AtomicBool>,
+}
+
+impl PostgresEngine {
+    pub fn new(settings: Settings, instance: Instance) -> Self {
+        Self {
+            settings,
+            instance,
+            admin_user: "admin".into(),
+            child: None,
+            interrupt: Arc::default(),
+        }
+    }
+
+    pub fn with_admin_user(mut self, user: &str) -> Self {
+        self.admin_user = user.to_owned();
+        self
+    }
+
+    pub fn with_interrupt(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.interrupt = flag;
+        self
+    }
+
+    /// Whether the agent runs the engine itself.
+    pub fn is_child_alive(&mut self) -> Result<bool> {
+        match self.child.as_mut().map(Child::try_wait) {
+            None => Ok(false),
+            Some(Ok(status)) => Ok(status.is_none()),
+            // Reaped by the agent's sweep for orphans as process 1: gone.
+            Some(Err(e)) if e.raw_os_error() == Some(libc::ECHILD) => Ok(false),
+            Some(Err(e)) => Err(Error::io("wait for postgres")(e)),
+        }
+    }
+
+    fn version_dir(&self) -> PathBuf {
+        self.settings
+            .data_root
+            .join(self.settings.major.to_string())
+    }
+
+    fn data_dir(&self) -> PathBuf {
+        self.version_dir().join("data")
+    }
+
+    fn staging_dir(&self) -> PathBuf {
+        self.version_dir().join("data.initializing")
+    }
+
+    fn client(&self) -> Client {
+        Client {
+            bin_dir: self.settings.bin_dir.clone(),
+            socket_dir: self.settings.run_dir.clone(),
+            home: self.settings.data_root.clone(),
+        }
+    }
+
+    fn step(&self, name: &str) -> Result<()> {
+        log::step(name);
+        if self.interrupt.load(Ordering::SeqCst) {
+            Err(Error::Interrupted)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn run_tool(&self, mut cmd: std::process::Command, what: &str) -> Result<()> {
+        cmd.stdout(Stdio::null());
+        let out = crate::proc::run(cmd, None, Duration::from_secs(300))?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let detail: Vec<&str> = out
+            .stderr
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .take(5)
+            .collect();
+        Err(Error::Engine(format!(
+            "{what} failed ({}): {}",
+            out.status,
+            detail.join("; ")
+        )))
+    }
+
+    /// `initdb` into the staging directory, then the rename that makes it the cluster.
+    fn create_cluster(&self) -> Result<()> {
+        let data = self.data_dir();
+        let staging = self.staging_dir();
+        match fs::remove_dir_all(&staging) {
+            Ok(()) => log::info("removed the unfinished cluster of an earlier start"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::io(format!("remove {}", staging.display()))(e)),
+        }
+
+        self.step("initdb")?;
+        let mut cmd = self.client().command("initdb");
+        cmd.arg("-D").arg(&staging).args([
+            "--username=postgres",
+            "--auth-local=peer",
+            "--auth-host=scram-sha-256",
+            "--encoding=UTF8",
+            "--locale=C.UTF-8",
+            "--no-instructions",
+        ]);
+        self.run_tool(cmd, "initdb")?;
+
+        self.step("commit")?;
+        fs::rename(&staging, &data).map_err(Error::io(format!(
+            "rename {} to {}",
+            staging.display(),
+            data.display()
+        )))?;
+        files::sync_dir(&self.version_dir()).map_err(Error::io("sync the data directory's parent"))
+    }
+
+    /// The agent's files in the cluster, written again on every start.
+    fn write_configuration(&self) -> Result<()> {
+        let data = self.data_dir();
+        let conf_d = data.join("conf.d");
+        fs::create_dir_all(&conf_d).map_err(Error::io(format!("create {}", conf_d.display())))?;
+
+        let main = format!(
+            "# Written by origin-database-agent at every start: changes are overwritten.\n\
+             # The customer's parameters are in conf.d/20-parameters.conf.\n\
+             listen_addresses = '*'\n\
+             port = 5432\n\
+             unix_socket_directories = {socket}\n\
+             # The container's /dev/shm is 64 MiB.\n\
+             dynamic_shared_memory_type = mmap\n\
+             shared_preload_libraries = 'pg_stat_statements'\n\
+             password_encryption = 'scram-sha-256'\n\
+             logging_collector = off\n\
+             log_destination = 'stderr'\n\
+             log_line_prefix = '%m [%p] %q%u@%d '\n\
+             include_dir = 'conf.d'\n",
+            socket = params::quote(&self.settings.run_dir.to_string_lossy()),
+        );
+        files::write_atomic(&data.join("postgresql.conf"), &main)?;
+
+        // The superuser: the local socket only. Everyone else: a password.
+        let hba = "# Written by origin-database-agent at every start.\n\
+                   local all postgres peer\n\
+                   host  all postgres 0.0.0.0/0 reject\n\
+                   host  all postgres ::/0      reject\n\
+                   host  all all      0.0.0.0/0 scram-sha-256\n\
+                   host  all all      ::/0      scram-sha-256\n";
+        files::write_atomic(&data.join("pg_hba.conf"), hba)?;
+        files::write_atomic(&data.join("pg_ident.conf"), "# Not used.\n")?;
+
+        let mut text = String::from(
+            "# Derived from the instance's memory and vCPUs by origin-database-agent.\n",
+        );
+        for (name, value) in defaults::derive(self.instance) {
+            text.push_str(&format!("{name} = {}\n", params::quote(&value)));
+        }
+        files::write_atomic(&conf_d.join("10-defaults.conf"), &text)?;
+
+        let user = conf_d.join("20-parameters.conf");
+        if !user.exists() {
+            files::write_atomic(&user, &params::render(&Parameters::new()))?;
+        }
+        Ok(())
+    }
+
+    fn user_parameters_path(&self) -> PathBuf {
+        self.data_dir().join("conf.d").join("20-parameters.conf")
+    }
+
+    fn read_user_parameters(&self) -> Result<Parameters> {
+        let path = self.user_parameters_path();
+        match fs::read_to_string(&path) {
+            Ok(t) => Ok(params::parse(&t)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Parameters::new()),
+            Err(e) => Err(Error::io(format!("read {}", path.display()))(e)),
+        }
+    }
+
+    fn ensure_extensions(&self) -> Result<()> {
+        let client = self.client();
+        for ext in PRELOADED_EXTENSIONS {
+            // template1 first: every database made from now on has them.
+            for db in ["template1", "postgres"] {
+                client.exec_in(
+                    db,
+                    &format!("CREATE EXTENSION IF NOT EXISTS {}", quote_ident(ext)),
+                    false,
+                    SQL_TIMEOUT,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The names of `names` whose change needs a restart.
+    fn needing_restart(&self, names: &[String]) -> Result<Vec<String>> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let list = names
+            .iter()
+            .map(|n| quote_literal(n))
+            .collect::<Vec<_>>()
+            .join(",");
+        let rows = self.client().rows(&format!("SELECT name FROM pg_settings WHERE context = 'postmaster' AND name IN ({list}) ORDER BY name"), SQL_TIMEOUT)?;
+        Ok(rows.into_iter().map(|r| r[0].clone()).collect())
+    }
+
+    /// Checks the configuration files by reading them the way a start does; `postgres -C`
+    /// also works next to a running engine, and names each parameter that is wrong.
+    fn check_configuration(&self) -> Result<()> {
+        let mut cmd = self.client().command("postgres");
+        cmd.arg("-D")
+            .arg(self.data_dir())
+            .args(["-C", "max_connections"]);
+        let out = crate::proc::run(cmd, None, Duration::from_secs(60))?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let reason = out
+            .stderr
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("the engine refused the configuration");
+        Err(Error::Invalid(
+            reason.trim().trim_start_matches("FATAL:").trim().to_owned(),
+        ))
+    }
+
+    fn wait_exit(child: &mut Child, limit: Duration) -> Result<Option<std::process::ExitStatus>> {
+        let deadline = Instant::now() + limit;
+        loop {
+            if let Some(st) = child.try_wait().map_err(Error::io("wait for postgres"))? {
+                return Ok(Some(st));
+            }
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn signal(child: &Child, sig: libc::c_int) {
+        // SAFETY: the pid is of a child that has not been waited for.
+        unsafe { libc::kill(child.id() as libc::pid_t, sig) };
+    }
+}
+
+impl Engine for PostgresEngine {
+    fn initialize(&mut self) -> Result<()> {
+        self.step("prepare")?;
+        let version_dir = self.version_dir();
+        fs::create_dir_all(&version_dir)
+            .map_err(Error::io(format!("create {}", version_dir.display())))?;
+
+        let data = self.data_dir();
+        let pg_version = data.join("PG_VERSION");
+        if pg_version.exists() {
+            let found = fs::read_to_string(&pg_version)
+                .map_err(Error::io(format!("read {}", pg_version.display())))?;
+            if found.trim() != self.settings.major.to_string() {
+                return Err(Error::Engine(format!(
+                    "{} is a cluster of version {}, this image runs {}",
+                    data.display(),
+                    found.trim(),
+                    self.settings.major
+                )));
+            }
+            log::info("the cluster exists: it is not initialized again");
+        } else if data.exists() {
+            // Not ours to remove: a cluster is renamed into place, so this was not made by an interrupted initialization.
+            return Err(Error::Engine(format!(
+                "{} exists but is not a cluster; the agent does not touch it",
+                data.display()
+            )));
+        } else {
+            self.create_cluster()?;
+        }
+        self.step("configure")?;
+        self.write_configuration()
+    }
+
+    fn start(&mut self) -> Result<()> {
+        if self.is_child_alive()? {
+            return Ok(());
+        }
+        self.step("start")?;
+        let mut cmd = self.client().command("postgres");
+        cmd.arg("-D").arg(self.data_dir()).stdin(Stdio::null());
+        self.child = Some(cmd.spawn().map_err(Error::io("start postgres"))?);
+
+        self.step("ready")?;
+        loop {
+            if let Some(st) = self
+                .child
+                .as_mut()
+                .and_then(|c| c.try_wait().ok().flatten())
+            {
+                self.child = None;
+                return Err(Error::Engine(format!(
+                    "postgres exited while starting: {st}"
+                )));
+            }
+            match self.client().ready() {
+                Readiness::Ready => break,
+                _ if self.interrupt.load(Ordering::SeqCst) => return Err(Error::Interrupted),
+                _ => thread::sleep(Duration::from_millis(100)),
+            }
+        }
+        self.step("extensions")?;
+        self.ensure_extensions()
+    }
+
+    fn stop(&mut self) -> Result<()> {
+        let Some(mut child) = self.child.take() else {
+            return Ok(());
+        };
+        if child
+            .try_wait()
+            .map_err(Error::io("wait for postgres"))?
+            .is_some()
+        {
+            return Ok(());
+        }
+        let started = Instant::now();
+        let grace = self.settings.stop_grace;
+
+        // Little is left to write at the shutdown, within the grace period.
+        self.step_unchecked("checkpoint");
+        if let Err(e) = self.client().exec("CHECKPOINT", grace / 2) {
+            log::info(&format!(
+                "the checkpoint before the stop failed, the shutdown writes it: {e}"
+            ));
+        }
+
+        // SIGINT is a fast shutdown: sessions are ended, so an open connection does not hold it up.
+        self.step_unchecked("shutdown");
+        Self::signal(&child, libc::SIGINT);
+        let left = grace.saturating_sub(started.elapsed());
+        match Self::wait_exit(&mut child, left)? {
+            Some(st) if st.success() => {
+                log::info("the engine shut down cleanly");
+                Ok(())
+            }
+            Some(st) => Err(Error::Engine(format!(
+                "postgres exited with {st} while stopping"
+            ))),
+            None => {
+                log::info(
+                    "the shutdown did not finish within the grace period: immediate shutdown, the next start recovers",
+                );
+                Self::signal(&child, libc::SIGQUIT);
+                if Self::wait_exit(&mut child, Duration::from_secs(3))?.is_none() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                Err(Error::Engine(
+                    "the engine did not shut down within the grace period".into(),
+                ))
+            }
+        }
+    }
+
+    fn apply_parameters(&mut self, parameters: &Parameters) -> Result<ApplyOutcome> {
+        params::validate(parameters)?;
+        let old = self.read_user_parameters()?;
+        let changed = params::changed(&old, parameters);
+        if changed.is_empty() {
+            return Ok(ApplyOutcome::default());
+        }
+        let path = self.user_parameters_path();
+        files::write_atomic(&path, &params::render(parameters))?;
+
+        // A configuration the engine refuses must not stay: the next start would fail on it.
+        if let Err(e) = self.check_configuration() {
+            let _ = files::write_atomic(&path, &params::render(&old));
+            return Err(e);
+        }
+        if self.client().ready() != Readiness::Ready {
+            return Ok(ApplyOutcome {
+                on_next_start: changed,
+                ..Default::default()
+            });
+        }
+        let restart_required = self.needing_restart(&changed)?;
+        self.client().exec("SELECT pg_reload_conf()", SQL_TIMEOUT)?;
+        let reloaded = changed
+            .iter()
+            .filter(|n| !restart_required.contains(n))
+            .cloned()
+            .collect();
+        Ok(ApplyOutcome {
+            reloaded,
+            restart_required,
+            on_next_start: Vec::new(),
+        })
+    }
+
+    fn set_admin_hash(&mut self, hash: &ScramVerifier) -> Result<()> {
+        let role = quote_ident(&self.admin_user);
+        let name = quote_literal(&self.admin_user);
+        if self.admin_user == "postgres"
+            || self.admin_user.starts_with("pg_")
+            || self.admin_user.is_empty()
+        {
+            return Err(Error::Invalid(format!(
+                "{} cannot be the admin user",
+                self.admin_user
+            )));
+        }
+        // No superuser: the admin creates roles and databases and reads statistics.
+        let attributes = "LOGIN CREATEROLE CREATEDB NOSUPERUSER NOREPLICATION NOBYPASSRLS";
+        let create = format!(
+            "DO $do$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = {name}) THEN CREATE ROLE {role} {attributes}; END IF; END $do$;\n"
+        );
+        self.client()
+            .exec_in("postgres", &create, false, SQL_TIMEOUT)?;
+        // Apart, and as a secret: an error of this statement says nothing of its text.
+        let password = format!(
+            "ALTER ROLE {role} {attributes} PASSWORD {};\nGRANT pg_monitor TO {role};\n",
+            hash.sql_literal()
+        );
+        self.client()
+            .exec_in("postgres", &password, true, SQL_TIMEOUT)?;
+        Ok(())
+    }
+
+    fn status(&mut self) -> Result<Status> {
+        let stopped = Status {
+            state: RunState::Stopped,
+            version: None,
+            role: None,
+            log_position: None,
+            in_sync: None,
+            pending_restart: Vec::new(),
+        };
+        match self.client().ready() {
+            Readiness::Down => Ok(stopped),
+            Readiness::Starting => Ok(Status {
+                state: RunState::Starting,
+                ..stopped
+            }),
+            Readiness::Ready => {
+                let rows = self.client().rows(
+                    "SELECT pg_is_in_recovery(), \
+                            CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_lsn() END, \
+                            current_setting('server_version'), \
+                            (NOT pg_is_in_recovery()) OR coalesce(pg_last_wal_receive_lsn() = pg_last_wal_replay_lsn(), false)",
+                    SQL_TIMEOUT,
+                )?;
+                let row = rows
+                    .first()
+                    .ok_or_else(|| Error::Engine("the status query returned nothing".into()))?;
+                let pending = self.client().rows(
+                    "SELECT name FROM pg_settings WHERE pending_restart ORDER BY name",
+                    SQL_TIMEOUT,
+                )?;
+                Ok(Status {
+                    state: RunState::Running,
+                    version: Some(row[2].clone()),
+                    role: Some(if row[0] == "t" {
+                        Role::Standby
+                    } else {
+                        Role::Primary
+                    }),
+                    log_position: Some(row[1].clone()),
+                    in_sync: Some(row[3] == "t"),
+                    pending_restart: pending.into_iter().map(|r| r[0].clone()).collect(),
+                })
+            }
+        }
+    }
+}
+
+impl PostgresEngine {
+    /// A step mark during a stop: a stop must go on when it is asked for again.
+    fn step_unchecked(&self, name: &str) {
+        log::step(name);
+    }
+}

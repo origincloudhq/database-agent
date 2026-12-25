@@ -1,0 +1,107 @@
+//! The interface between the agent and a database engine.
+//!
+//! One implementation per engine, selected by the image the agent ships in
+//! (`ORIGIN_DB_ENGINE`). PostgreSQL's is `postgres::PostgresEngine`.
+//!
+//! The methods after `status` are declared so that the interface is whole; each
+//! comes with its own issue and answers `NotImplemented` until then.
+
+use crate::error::{Error, Result};
+use crate::scram::ScramVerifier;
+use serde::Serialize;
+use std::collections::BTreeMap;
+
+/// The customer's parameters, in the engine's own names.
+pub type Parameters = BTreeMap<String, String>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    Primary,
+    Standby,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunState {
+    /// The engine accepts connections.
+    Running,
+    /// The engine runs but does not accept connections yet: start-up, or
+    /// recovery after a crash.
+    Starting,
+    Stopped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Status {
+    pub state: RunState,
+    /// The engine's version, e.g. `18.1`.
+    pub version: Option<String>,
+    pub role: Option<Role>,
+    /// The write-ahead log position: written on a primary, replayed on a standby.
+    pub log_position: Option<String>,
+    /// A primary is in sync; a standby is when it has replayed all it received.
+    pub in_sync: Option<bool>,
+    /// Parameters changed that wait for a restart.
+    pub pending_restart: Vec<String>,
+}
+
+/// What `apply_parameters` did, so that the caller knows what still needs a restart.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ApplyOutcome {
+    /// Changed parameters the running engine has taken up through a reload.
+    pub reloaded: Vec<String>,
+    /// Changed parameters that take effect only after a restart.
+    pub restart_required: Vec<String>,
+    /// Changed parameters the stopped engine takes up when it starts.
+    pub on_next_start: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplicationRole {
+    Primary,
+    Standby,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreTarget {
+    pub backup: String,
+    pub until: Option<String>,
+}
+
+pub trait Engine {
+    /// Makes the data directory ready, or leaves an existing one unchanged.
+    /// Safe to repeat, and to run after a kill at any point of an earlier run.
+    fn initialize(&mut self) -> Result<()>;
+    /// Starts the engine and returns when it accepts connections.
+    fn start(&mut self) -> Result<()>;
+    /// A planned stop: a checkpoint first, then a fast shutdown.
+    fn stop(&mut self) -> Result<()>;
+    /// Makes `parameters` the whole set of the customer's parameters.
+    fn apply_parameters(&mut self, parameters: &Parameters) -> Result<ApplyOutcome>;
+    /// Sets the admin user's password, given as a SCRAM-SHA-256 verifier.
+    fn set_admin_hash(&mut self, hash: &ScramVerifier) -> Result<()>;
+    fn status(&mut self) -> Result<Status>;
+
+    fn configure_replication(&mut self, _role: ReplicationRole) -> Result<()> {
+        Err(Error::NotImplemented("configure_replication"))
+    }
+    fn promote(&mut self) -> Result<()> {
+        Err(Error::NotImplemented("promote"))
+    }
+    fn rejoin(&mut self) -> Result<()> {
+        Err(Error::NotImplemented("rejoin"))
+    }
+    fn backup(&mut self) -> Result<()> {
+        Err(Error::NotImplemented("backup"))
+    }
+    fn restore(&mut self, _target: &RestoreTarget) -> Result<()> {
+        Err(Error::NotImplemented("restore"))
+    }
+    fn upgrade_major(&mut self) -> Result<()> {
+        Err(Error::NotImplemented("upgrade_major"))
+    }
+    fn metrics(&mut self) -> Result<BTreeMap<String, f64>> {
+        Err(Error::NotImplemented("metrics"))
+    }
+}
