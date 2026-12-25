@@ -98,13 +98,13 @@ RUN --mount=type=bind,from=pgdg-key,source=/pgdg.asc,target=/pgdg.asc \
     done; \
     rm /tmp/allowed; \
     # Nothing that differs from one build to the next, and nothing to install packages with later.
-    # debconf writes its database in a different order on every install; it is only read to install packages.
     # ssl-cert makes a key pair, and a link to it under the certificate's hash, on every install.
     find /etc/ssl -name '*snakeoil*' -delete; \
     find /etc/ssl/certs -xtype l -delete; \
     # systemd, which comes as a dependency, writes a random machine id. Images ship it empty.
     if [ -e /etc/machine-id ]; then : > /etc/machine-id; fi; \
     rm -f /etc/apt/sources.list.d/pgdg.sources /etc/apt/sources.list.d/debian.sources /etc/apt/apt.conf.d/10-snapshot /usr/share/keyrings/pgdg.asc; \
+    # debconf writes its database in a different order on every install; it is only read to install packages.
     rm -rf /var/lib/apt/lists/* /var/cache/apt /var/log/apt /var/log/dpkg.log /var/log/alternatives.log /var/cache/ldconfig/aux-cache /var/cache/fontconfig /var/cache/debconf/*.dat /var/cache/debconf/*-old /var/lib/dpkg/*-old /etc/*-; \
     day="$((SOURCE_DATE_EPOCH / 86400))"; \
     awk -F: -v OFS=: -v day="${day}" '$3 != "" { $3 = day } { print }' /etc/shadow > /etc/shadow.new; \
