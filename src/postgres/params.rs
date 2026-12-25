@@ -6,24 +6,31 @@ use crate::error::{Error, Result};
 /// Parameters the agent decides. The customer cannot set them: they keep the
 /// engine reachable only where it should be, keep the images' known limits
 /// worked around, belong to features that come with their own issues, or load
-/// code and run commands, which can lock everyone out, the agent included.
+/// code and run commands, which can lock everyone out, the agent included, or
+/// ask the machine for what it may not have, so that the engine cannot start.
 const RESERVED: &[&str] = &[
     "archive_cleanup_command",
     "archive_command",
     "archive_library",
     "archive_mode",
+    "archive_timeout",
     "cluster_name",
     "config_file",
     "data_directory",
+    "debug_io_direct",
     "dynamic_library_path",
     "dynamic_shared_memory_type",
     "extension_control_path",
     "external_pid_file",
     "hba_file",
+    "hot_standby",
+    "huge_page_size",
+    "huge_pages",
     "ident_file",
     "include",
     "include_dir",
     "include_if_exists",
+    "io_method",
     "jit_provider",
     "listen_addresses",
     "local_preload_libraries",
@@ -31,12 +38,16 @@ const RESERVED: &[&str] = &[
     "log_directory",
     "log_filename",
     "logging_collector",
+    "max_replication_slots",
+    "max_slot_wal_keep_size",
+    "max_wal_senders",
     "oauth_validator_libraries",
     "password_encryption",
     "port",
     "primary_conninfo",
     "primary_slot_name",
     "recovery_end_command",
+    "recovery_min_apply_delay",
     "recovery_target",
     "recovery_target_action",
     "recovery_target_inclusive",
@@ -47,6 +58,7 @@ const RESERVED: &[&str] = &[
     "recovery_target_xid",
     "restore_command",
     "session_preload_libraries",
+    "shared_memory_type",
     "shared_preload_libraries",
     "ssl",
     "ssl_ca_file",
@@ -54,9 +66,15 @@ const RESERVED: &[&str] = &[
     "ssl_crl_file",
     "ssl_key_file",
     "ssl_passphrase_command",
+    "summarize_wal",
+    "sync_replication_slots",
+    "synchronized_standby_slots",
+    "synchronous_standby_names",
     "unix_socket_directories",
     "unix_socket_group",
     "unix_socket_permissions",
+    "wal_keep_size",
+    "wal_level",
 ];
 
 pub fn validate(parameters: &Parameters) -> Result<()> {

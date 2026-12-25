@@ -49,7 +49,14 @@ pub fn run(settings: &Settings, signals: &Signals) -> Result<i32> {
 
     let started = (|| -> Result<()> {
         engine.initialize()?;
-        engine.apply_parameters(&config.parameter_texts())?;
+        match engine.apply_parameters(&config.parameter_texts()) {
+            Ok(_) => {}
+            // As at a reload: a refused change leaves the parameters as they were.
+            Err(e @ Error::Invalid(_)) => log::info(&format!(
+                "the parameters are refused, the engine starts with the last accepted ones: {e}"
+            )),
+            Err(e) => return Err(e),
+        }
         // Before the engine accepts writes: a broken backup path shows at once.
         // It is reported and the engine starts: a database that is down helps no one.
         if let Some(backup) = &config.backup {

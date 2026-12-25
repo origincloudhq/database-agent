@@ -499,3 +499,102 @@ fn a_reload_takes_the_admins_name_from_the_configuration() {
         }
     }
 }
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn a_volume_with_another_majors_cluster_gets_no_new_one() {
+    let c = started();
+    c.stop();
+    let (own, other) = (major(), major() - 1);
+    let moved = docker(&[
+        "run",
+        "--rm",
+        "--user",
+        "999",
+        "--entrypoint",
+        "mv",
+        "--volumes-from",
+        &c.name,
+        &image(),
+        &format!("/var/lib/postgresql/{own}"),
+        &format!("/var/lib/postgresql/{other}"),
+    ]);
+    assert!(moved.ok, "{}", moved.stderr);
+
+    c.start();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while c.running() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the agent runs: {}",
+            c.logs()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    assert_ne!(c.exit_code(), 0);
+    let log = c.logs();
+    assert!(
+        log.contains(&format!(
+            "a cluster of version {other}, this image runs {own}"
+        )),
+        "{log}"
+    );
+    assert_eq!(
+        c.system_identifier(),
+        None,
+        "a cluster was made next to the other"
+    );
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn what_would_keep_the_engine_from_starting_is_refused() {
+    let config = |parameters: &str| {
+        format!(
+            r#"{{"instance":{{"memory_mib":1024}},"admin":{{"password_hash":"{HASH_A}"}},"parameters":{parameters}}}"#
+        )
+    };
+    // Accepted, and needing a restart: the engine starts with it.
+    let accepted =
+        r#"{"max_connections":10,"superuser_reserved_connections":4,"shared_buffers":"300MB"}"#;
+    let c = Container::run(&Options {
+        config: &config("{}"),
+        env: &[],
+    });
+    c.wait_runs(1);
+    std::fs::write(c.config_path(), config(accepted)).unwrap();
+    c.stop();
+    c.start();
+    c.wait_runs(2);
+    let show = |what: &str| {
+        c.superuser_sql(&format!("SHOW {what}"))
+            .stdout
+            .trim()
+            .to_owned()
+    };
+    assert_eq!(show("shared_buffers"), "300MB", "{}", c.logs());
+
+    let refused = [
+        r#"{"wal_level":"minimal"}"#,
+        r#"{"max_wal_senders":0}"#,
+        r#"{"huge_pages":"on"}"#,
+        r#"{"max_connections":2}"#,
+        r#"{"max_connections":10,"reserved_connections":8}"#,
+        r#"{"shared_buffers":"2GB"}"#,
+        r#"{"max_connections":100000}"#,
+    ];
+    for bad in refused {
+        let out = c.agent(&["apply-parameters", "-"], Some(bad));
+        assert!(!out.ok, "{bad} was accepted: {}", out.stdout);
+    }
+
+    // In the configuration file at a start: refused, and the last accepted ones stay.
+    for (start, bad) in (3..).zip([refused[0], refused[3], refused[5]]) {
+        std::fs::write(c.config_path(), config(bad)).unwrap();
+        c.stop();
+        c.start();
+        c.wait_runs(start);
+        assert_eq!(show("shared_buffers"), "300MB", "{bad}: {}", c.logs());
+    }
+    assert!(c.logs().contains("the parameters are refused"));
+}

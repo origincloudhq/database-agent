@@ -40,7 +40,8 @@ later issue; until then a configuration file and a few commands drive it.
   unfinished cluster and begins again, or finds the cluster and starts it unchanged. It
   never initializes over a cluster, and refuses a `data` directory that is not one.
   Everything else (configuration, the admin role, extensions) is written or checked on
-  every start.
+  every start. It makes no new cluster on a volume that holds one of another major
+  version: a wrong image fails to start instead of serving an empty database.
 - **Keeps the superuser for itself.** The customer's *admin* user can create roles and
   databases and read statistics (`CREATEROLE CREATEDB`, member of `pg_monitor`). It is
   no superuser. The `postgres` superuser is reachable only over the container's local
@@ -58,12 +59,16 @@ later issue; until then a configuration file and a few commands drive it.
   with the engine (`postgres -C`) before they stay, writes them to
   `conf.d/20-parameters.conf`, reloads, and says which parameters took effect through
   the reload and which wait for a restart. A refused change leaves the previous file.
-  The reload is a signal to the engine, so it needs no session.
+  The reload is a signal to the engine, so it needs no session. It also refuses what a
+  start would refuse only later: no connection left beside the reserved ones, or more
+  shared memory than 80% of the instance's. Refused parameters in the configuration file
+  are logged at the start, and the engine starts with the last accepted ones.
   Parameters the agent decides (`listen_addresses`, `shared_preload_libraries`,
   `dynamic_shared_memory_type`, the log destination, the settings of replication,
-  archiving and TLS to come) cannot be set, nor can those that load code or run commands
-  (`session_preload_libraries`, `dynamic_library_path`, `ssl_passphrase_command` and the
-  like).
+  archiving and TLS to come, among them `wal_level`) cannot be set, nor can those that
+  load code or run commands (`session_preload_libraries`, `dynamic_library_path`,
+  `ssl_passphrase_command` and the like), nor those that ask the machine for what it may
+  not have (`huge_pages`, `io_method`). The list is in `src/postgres/params.rs`.
 - **Checks the backup location at the start.** With a `backup` in the configuration, it
   uploads one small object with WAL-G (`origin-database-agent/start-up-check`) before the
   engine accepts writes. A failure is logged and the engine starts all the same. Every

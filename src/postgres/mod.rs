@@ -25,7 +25,8 @@ use crate::scram::ScramVerifier;
 use crate::settings::Settings;
 use client::{Client, Readiness, quote_ident, quote_literal};
 use std::fs;
-use std::path::PathBuf;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,6 +37,21 @@ const SQL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The extensions created in every database, and so in every new one.
 const PRELOADED_EXTENSIONS: &[&str] = &["pg_stat_statements"];
+
+/// The server's own roles are not the admin's to be. A longer name than 63
+/// bytes would be cut short by the server, and `$` could end the `DO` block the
+/// role is made in.
+fn validate_admin_user(user: &str) -> Result<()> {
+    if user.is_empty()
+        || user.len() > 63
+        || user == "postgres"
+        || user.starts_with("pg_")
+        || user.chars().any(|c| c == '$' || c.is_control())
+    {
+        return Err(Error::Invalid(format!("{user:?} cannot be the admin user")));
+    }
+    Ok(())
+}
 
 pub struct PostgresEngine {
     settings: Settings,
@@ -131,6 +147,32 @@ impl PostgresEngine {
             out.status,
             detail.join("; ")
         )))
+    }
+
+    /// A volume with another major's cluster holds the customer's data: a new,
+    /// empty cluster next to it would be served in its place. Moving it to this
+    /// major is `upgrade_major`.
+    fn refuse_other_majors(&self) -> Result<()> {
+        let root = &self.settings.data_root;
+        let read = || Error::io(format!("read {}", root.display()));
+        for entry in fs::read_dir(root).map_err(read())? {
+            let entry = entry.map_err(read())?;
+            let Some(major) = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let version = entry.path().join("data").join("PG_VERSION");
+            if major != self.settings.major && version.try_exists().map_err(read())? {
+                return Err(Error::Engine(format!(
+                    "the volume holds a cluster of version {major}, this image runs {}: the agent does not make a new one",
+                    self.settings.major
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// `initdb` into the staging directory, then the rename that makes it the cluster.
@@ -262,16 +304,70 @@ impl PostgresEngine {
         Ok(rows.into_iter().map(|r| r[0].clone()).collect())
     }
 
-    /// Checks the configuration files by reading them the way a start does; `postgres -C`
-    /// also works next to a running engine, and names each parameter that is wrong.
+    /// Checks the configuration files the way a start would read them, without
+    /// starting. `postgres -C` refuses a wrong name or value; what a start
+    /// refuses only later, the agent checks on the values `-C` reports.
+    ///
+    /// `-C` computes the shared memory only where no engine runs, so it gets a
+    /// scratch data directory with the cluster's control file and the real
+    /// configuration.
     fn check_configuration(&self) -> Result<()> {
+        let scratch = self
+            .settings
+            .run_dir
+            .join(format!("config-check-{}", std::process::id()));
+        let checked = self.make_scratch(&scratch).and_then(|()| {
+            let value = |name: &str| self.configured(&scratch, name);
+            let shared = value("shared_memory_size")?;
+            let connections = value("max_connections")?;
+            let reserved =
+                value("superuser_reserved_connections")? + value("reserved_connections")?;
+            if reserved >= connections {
+                return Err(Error::Invalid(format!(
+                    "max_connections ({connections}) must be more than the {reserved} reserved connections"
+                )));
+            }
+            // The rest is for the sessions' own memory and the system.
+            let limit = self.instance.memory_mib * 8 / 10;
+            if shared > limit {
+                return Err(Error::Invalid(format!(
+                    "these settings need {shared} MB of shared memory, this instance allows {limit} MB"
+                )));
+            }
+            Ok(())
+        });
+        let _ = fs::remove_dir_all(&scratch);
+        checked
+    }
+
+    fn make_scratch(&self, scratch: &Path) -> Result<()> {
+        let data = self.data_dir();
+        let _ = fs::remove_dir_all(scratch);
+        let make = || -> std::io::Result<()> {
+            fs::create_dir_all(scratch.join("global"))?;
+            fs::set_permissions(scratch, fs::Permissions::from_mode(0o700))?;
+            for file in ["PG_VERSION", "global/pg_control"] {
+                fs::copy(data.join(file), scratch.join(file))?;
+            }
+            fs::write(scratch.join("postgresql.auto.conf"), "")
+        };
+        make().map_err(Error::io(format!("create {}", scratch.display())))
+    }
+
+    /// The number the configuration gives `name`.
+    fn configured(&self, scratch: &Path, name: &str) -> Result<u64> {
+        let config = self.data_dir().join("postgresql.conf");
         let mut cmd = self.client().command("postgres");
         cmd.arg("-D")
-            .arg(self.data_dir())
-            .args(["-C", "max_connections"]);
+            .arg(scratch)
+            .arg("-c")
+            .arg(format!("config_file={}", config.display()))
+            .args(["-C", name]);
         let out = crate::proc::run(cmd, None, Duration::from_secs(60))?;
         if out.status.success() {
-            return Ok(());
+            return out.stdout.trim().parse().map_err(|_| {
+                Error::Engine(format!("postgres -C {name} did not answer with a number"))
+            });
         }
         let reason = out
             .stderr
@@ -330,6 +426,7 @@ impl Engine for PostgresEngine {
                 data.display()
             )));
         } else {
+            self.refuse_other_majors()?;
             self.create_cluster()?;
         }
         self.step("configure")?;
@@ -432,11 +529,15 @@ impl Engine for PostgresEngine {
             let _ = files::write_atomic(&path, &params::render(&old));
             return Err(e);
         }
-        if self.client().ready() != Readiness::Ready {
-            return Ok(ApplyOutcome {
+        let waits = |changed| {
+            Ok(ApplyOutcome {
                 on_next_start: changed,
                 ..Default::default()
-            });
+            })
+        };
+        let ready = self.client().ready();
+        if ready == Readiness::Down {
+            return waits(changed);
         }
         // Through a signal, not a session: the engine takes the file up even
         // when no one can connect, so that it never runs on what the file no
@@ -444,6 +545,10 @@ impl Engine for PostgresEngine {
         if let Err(e) = self.reload_engine() {
             let _ = files::write_atomic(&path, &params::render(&old));
             return Err(e);
+        }
+        // Starting up, in recovery: it has the signal, but cannot be asked yet.
+        if ready != Readiness::Ready {
+            return waits(changed);
         }
         let restart_required = self.needing_restart(&changed)?;
         let reloaded = changed
@@ -461,15 +566,7 @@ impl Engine for PostgresEngine {
     fn set_admin_hash(&mut self, hash: &ScramVerifier) -> Result<()> {
         let role = quote_ident(&self.admin_user);
         let name = quote_literal(&self.admin_user);
-        if self.admin_user == "postgres"
-            || self.admin_user.starts_with("pg_")
-            || self.admin_user.is_empty()
-        {
-            return Err(Error::Invalid(format!(
-                "{} cannot be the admin user",
-                self.admin_user
-            )));
-        }
+        validate_admin_user(&self.admin_user)?;
         // No superuser: the admin creates roles and databases and reads statistics.
         let attributes = "LOGIN CREATEROLE CREATEDB NOSUPERUSER NOREPLICATION NOBYPASSRLS";
         let create = format!(
@@ -538,5 +635,26 @@ impl PostgresEngine {
     /// A step mark during a stop: a stop must go on when it is asked for again.
     fn step_unchecked(&self, name: &str) {
         log::step(name);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admin_names() {
+        assert!(validate_admin_user("app_owner").is_ok());
+        assert!(validate_admin_user(&"a".repeat(63)).is_ok());
+        for bad in [
+            "",
+            "postgres",
+            "pg_monitor",
+            "a$do$b",
+            "a\nb",
+            &"a".repeat(64),
+        ] {
+            assert!(validate_admin_user(bad).is_err(), "{bad:?}");
+        }
     }
 }
