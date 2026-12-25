@@ -52,11 +52,11 @@ fn initializes_starts_and_reports_status() {
     assert!(!show("shared_buffers").is_empty());
 
     // The agent is not the superuser's way in for the customer, and it does not run as root.
-    let ps = docker(&["exec", &c.name, "ps", "-o", "user=,pid=", "-p", "1"]);
+    let status = docker(&["exec", &c.name, "cat", "/proc/1/status"]);
     assert!(
-        ps.stdout.trim().starts_with("postgres"),
+        status.stdout.contains("\nUid:\t999\t999\t999\t999\n"),
         "the agent runs as the service user: {}",
-        ps.stdout
+        status.stdout
     );
 }
 
@@ -370,7 +370,7 @@ fn an_unplanned_stop_is_a_crash_recovery_and_the_agent_exits_non_zero() {
     let c = started();
     let pid = c.superuser_sql("SELECT pg_postmaster_start_time() IS NOT NULL; SELECT split_part(pg_read_file('postmaster.pid'), E'\\n', 1)");
     let pid = pid.stdout.lines().last().unwrap().trim().to_owned();
-    assert!(docker(&["exec", &c.name, "kill", "-9", &pid]).ok);
+    assert!(docker(&["exec", &c.name, "sh", "-c", &format!("kill -9 {pid}")]).ok);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while c.running() {
         assert!(

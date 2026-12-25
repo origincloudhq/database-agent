@@ -61,7 +61,8 @@ RUN --mount=type=bind,from=pgdg-key,source=/pgdg.asc,target=/pgdg.asc \
     apt-get update; \
     apt-get install -y --no-install-recommends ca-certificates; \
     # PostgreSQL's packages, whose key was checked against its checksum above.
-    cp /pgdg.asc /usr/share/keyrings/pgdg.asc; \
+    # ADD leaves the file readable by root only, and apt verifies as its own user.
+    install -m 0644 /pgdg.asc /usr/share/keyrings/pgdg.asc; \
     printf '%s\n' \
       'Types: deb' \
       'URIs: https://apt.postgresql.org/pub/repos/apt' \
@@ -81,8 +82,13 @@ RUN --mount=type=bind,from=pgdg-key,source=/pgdg.asc,target=/pgdg.asc \
       "postgresql-${PG_MAJOR}-pgvector=${PGVECTOR_VERSION}" \
       "postgresql-${PG_MAJOR}-postgis-3=${POSTGIS_VERSION}" \
       "postgresql-${PG_MAJOR}-postgis-3-scripts=${POSTGIS_VERSION}"; \
-    # Only the allowlisted extensions: the others' files are removed.
     ext_dir="/usr/share/postgresql/${PG_MAJOR}/extension"; \
+    # PostGIS ships <name>-3.control, and links <name>.control to it. Each extension keeps one file, under its own name.
+    for versioned in "${ext_dir}"/*-3.control; do \
+      cp --remove-destination "${versioned}" "${versioned%-3.control}.control"; \
+      rm "${versioned}"; \
+    done; \
+    # Only the allowlisted extensions: the others' files are removed.
     grep -v '^#' /extensions.allowlist | sort > /tmp/allowed; \
     for control in "${ext_dir}"/*.control; do \
       name="$(basename "${control}" .control)"; \

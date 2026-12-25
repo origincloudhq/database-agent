@@ -59,9 +59,15 @@ if [[ "${MODE}" == push ]]; then
   metadata=(--metadata-file "${DIGEST_FILE:?DIGEST_FILE says where the digest is written}")
 fi
 
+# A builder of its own: Docker's default one cannot write an OCI archive or
+# attach an SBOM.
+readonly BUILDER=origin-database-agent
+docker buildx inspect "${BUILDER}" >/dev/null 2>&1 || docker buildx create --name "${BUILDER}" --driver docker-container >/dev/null
+
 cd "${ROOT}"
 # No cache: it would make the build depend on earlier builds.
 docker buildx build \
+  --builder "${BUILDER}" \
   --file images/Dockerfile \
   --no-cache "${attestations[@]}" "${metadata[@]}" \
   --build-arg "BASE_IMAGE=${BASE_IMAGE}" \
