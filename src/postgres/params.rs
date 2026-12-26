@@ -171,6 +171,10 @@ mod tests {
                 "fsync",
                 "full_page_writes",
                 "pre_auth_delay",
+                "supautils.privileged_extensions",
+                "supautils.privileged_role",
+                "supautils.superuser",
+                "supautils.extension_custom_scripts_path",
                 "log_transaction_sample_rate",
                 "debug_print_parse",
                 // Unknown, and not names at all.

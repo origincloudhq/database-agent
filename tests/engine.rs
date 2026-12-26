@@ -49,7 +49,10 @@ fn initializes_starts_and_reports_status() {
     };
     assert_eq!(show("max_connections"), "150");
     assert_eq!(show("dynamic_shared_memory_type"), "mmap");
-    assert_eq!(show("shared_preload_libraries"), "pg_stat_statements");
+    assert_eq!(
+        show("shared_preload_libraries"),
+        "supautils, pg_stat_statements"
+    );
     assert!(!show("shared_buffers").is_empty());
 
     // The agent is not the superuser's way in for the customer, and it does not run as root.

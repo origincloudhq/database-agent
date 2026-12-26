@@ -1,4 +1,4 @@
-# The engine image: PostgreSQL, the agent and WAL-G, on Debian 13.
+# The engine image: PostgreSQL, supautils, the agent and WAL-G, on Debian 13.
 #
 #   release/build-image.sh <major> <out>
 #
@@ -31,6 +31,60 @@ ARG PG_MAJOR
 RUN --mount=type=bind,source=images,target=/images \
     install -D -m 0644 "/images/parameters-${PG_MAJOR}.json" "/out/usr/share/origin-database-agent/parameters-${PG_MAJOR}.json"
 
+# supautils, from its source at a pinned version and checksum, as a package of
+# our own: so the image's package database, and with it its SBOM, lists it.
+# The patch leaves it its handling of extensions only, which images/supautils/
+# origin_extensions.c does.
+FROM ${BASE_IMAGE} AS supautils-source
+ARG SUPAUTILS_VERSION
+ARG SUPAUTILS_SHA256
+ADD --checksum=sha256:${SUPAUTILS_SHA256} https://github.com/supabase/supautils/archive/refs/tags/v${SUPAUTILS_VERSION}.tar.gz /supautils.tar.gz
+
+FROM ${BASE_IMAGE} AS supautils
+ARG PG_MAJOR
+ARG PGDG_COMPONENTS
+ARG SNAPSHOT
+ARG SOURCE_DATE_EPOCH
+ARG SUPAUTILS_VERSION
+RUN --mount=type=bind,from=pgdg-key,source=/pgdg.asc,target=/pgdg.asc \
+    --mount=type=bind,from=supautils-source,source=/supautils.tar.gz,target=/supautils.tar.gz \
+    --mount=type=bind,source=images,target=/images \
+    set -eux; \
+    export DEBIAN_FRONTEND=noninteractive; \
+    . /images/apt-sources.sh; \
+    # The server's headers, at the versions of the lock file's packages.
+    locked() { sed -n "s/^$1=//p" "/images/pgdg-${PG_MAJOR}.lock"; }; \
+    server="$(locked "postgresql-${PG_MAJOR}")"; \
+    libpq="$(locked libpq5)"; \
+    common="$(locked postgresql-common)"; \
+    apt-get install -y --no-install-recommends gcc libc6-dev libicu-dev make patch \
+      "postgresql-server-dev-${PG_MAJOR}=${server}" "postgresql-${PG_MAJOR}=${server}" \
+      "libpq5=${libpq}" "libpq-dev=${libpq}" \
+      "postgresql-common=${common}" "postgresql-common-dev=${common}" "postgresql-client-common=${common}"; \
+    mkdir /src; \
+    tar -xzf /supautils.tar.gz -C /src --strip-components=1; \
+    patch -d /src -p1 --fuzz=0 < /images/supautils/extensions-only.patch; \
+    cp /images/supautils/origin_extensions.[ch] /src/src/; \
+    # No LLVM bitcode: nothing of it is called often enough to be compiled at run time.
+    make -C /src -j"$(nproc)" PG_CONFIG="/usr/lib/postgresql/${PG_MAJOR}/bin/pg_config" with_llvm=no supautils.so; \
+    pkg=/pkg; \
+    install -D -m 0644 /src/supautils.so "${pkg}/usr/lib/postgresql/${PG_MAJOR}/lib/supautils.so"; \
+    strip --strip-unneeded "${pkg}/usr/lib/postgresql/${PG_MAJOR}/lib/supautils.so"; \
+    install -D -m 0644 /src/LICENSE "${pkg}/usr/share/doc/postgresql-${PG_MAJOR}-supautils/copyright"; \
+    install -m 0644 /images/supautils/extensions-only.patch /images/supautils/origin_extensions.[ch] \
+      "${pkg}/usr/share/doc/postgresql-${PG_MAJOR}-supautils/"; \
+    mkdir "${pkg}/DEBIAN"; \
+    printf '%s\n' \
+      "Package: postgresql-${PG_MAJOR}-supautils" \
+      "Version: ${SUPAUTILS_VERSION}+origin1" \
+      'Architecture: amd64' \
+      'Maintainer: Origin Cloud <https://github.com/origincloudhq/database-agent>' \
+      "Depends: postgresql-${PG_MAJOR}" \
+      'Description: supautils (Apache-2.0), patched to handle extension statements only' \
+      > "${pkg}/DEBIAN/control"; \
+    mkdir /out; \
+    dpkg-deb --root-owner-group --build "${pkg}" /out/supautils.deb
+
 # What the agent adds, as one layer. dist/ holds the agent that
 # release/build.sh built.
 FROM scratch AS overlay
@@ -45,40 +99,11 @@ ARG SNAPSHOT
 ARG SOURCE_DATE_EPOCH
 
 RUN --mount=type=bind,from=pgdg-key,source=/pgdg.asc,target=/pgdg.asc \
+    --mount=type=bind,from=supautils,source=/out,target=/supautils \
     --mount=type=bind,source=images,target=/images \
     set -eux; \
     export DEBIAN_FRONTEND=noninteractive; \
-    # The Debian packages come from one day's snapshot of the archive.
-    rm -f /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources; \
-    printf '%s\n' \
-      'Types: deb' \
-      "URIs: http://snapshot.debian.org/archive/debian/${SNAPSHOT}/" \
-      'Suites: trixie trixie-updates' \
-      'Components: main' \
-      'Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg' \
-      '' \
-      'Types: deb' \
-      "URIs: http://snapshot.debian.org/archive/debian-security/${SNAPSHOT}/" \
-      'Suites: trixie-security' \
-      'Components: main' \
-      'Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg' \
-      > /etc/apt/sources.list.d/debian.sources; \
-    echo 'Acquire::Check-Valid-Until "false";' > /etc/apt/apt.conf.d/10-snapshot; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends ca-certificates; \
-    # PostgreSQL's packages, whose key was checked against its checksum above.
-    # ADD leaves the file readable by root only, and apt verifies as its own user.
-    install -m 0644 /pgdg.asc /usr/share/keyrings/pgdg.asc; \
-    # The archive, which keeps the versions the repository has moved on from.
-    pgdg=https://apt-archive.postgresql.org/pub/repos/apt; \
-    printf '%s\n' \
-      'Types: deb' \
-      "URIs: ${pgdg}" \
-      'Suites: trixie-pgdg-archive' \
-      "Components: ${PGDG_COMPONENTS}" \
-      'Signed-By: /usr/share/keyrings/pgdg.asc' \
-      > /etc/apt/sources.list.d/pgdg.sources; \
-    apt-get update; \
+    . /images/apt-sources.sh; \
     # The service user, with the ids the data on the volume keeps. No cluster is made: the agent makes it.
     groupadd --system --gid 999 postgres; \
     useradd --system --uid 999 --gid 999 --home-dir /var/lib/postgresql --no-create-home --shell /usr/sbin/nologin postgres; \
@@ -92,6 +117,7 @@ RUN --mount=type=bind,from=pgdg-key,source=/pgdg.asc,target=/pgdg.asc \
     diff /tmp/pinned /tmp/taken || { echo "images/pgdg-${PG_MAJOR}.lock (<) is not what the build takes from PostgreSQL's repository (>)" >&2; exit 1; }; \
     apt-get install -y --no-install-recommends $(cat /tmp/pinned); \
     rm /tmp/pinned /tmp/uris /tmp/taken; \
+    dpkg -i /supautils/supautils.deb; \
     ext_dir="/usr/share/postgresql/${PG_MAJOR}/extension"; \
     # PostGIS ships <name>-3.control, and links <name>.control to it. Each extension keeps one file, under its own name.
     for versioned in "${ext_dir}"/*-3.control; do \

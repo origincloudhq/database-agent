@@ -2,10 +2,10 @@
 //! of the image under test, as it does on the container OS, and the tests
 //! drive it with `docker`.
 //!
-//! `ORIGIN_DB_TEST_IMAGE` names the image. To try the agent without building an
-//! image, name the official `postgres:<major>` image and give
-//! `ORIGIN_DB_TEST_AGENT_BIN` (the musl binary) and `ORIGIN_DB_TEST_MAJOR`: the
-//! binary is mounted into the container. `ORIGIN_DB_TEST_VOLUME_DIR` puts the
+//! `ORIGIN_DB_TEST_IMAGE` names the image. To try a changed agent without
+//! building the image again, give `ORIGIN_DB_TEST_AGENT_BIN` (the musl binary)
+//! and `ORIGIN_DB_TEST_MAJOR`: the binary is mounted into a container of an
+//! engine image of ours, which has the libraries the agent loads. `ORIGIN_DB_TEST_VOLUME_DIR` puts the
 //! volumes in a directory of the host (a tmpfs one is fast) instead of Docker volumes.
 #![allow(dead_code)]
 

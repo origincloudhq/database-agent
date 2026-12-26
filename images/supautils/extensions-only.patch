@@ -1,0 +1,68 @@
+supautils: handle extension statements only, with our own handler.
+
+The images load supautils for one thing, so that the admin can create the
+allowlisted extensions. Its other handlers also run statements of the
+privileged role as the superuser: ALTER ROLE on any role that is not
+privileged, without the ADMIN option (and none on the admin itself), event
+triggers, publications (ALTER on anyone's), foreign data wrappers. No setting
+turns them off, so they are not called. Its handler of extension statements
+runs them in every database and in whatever schema they name, so
+origin_extensions.c takes its place. Check this again at every version bump.
+
+--- a/src/supautils.c
++++ b/src/supautils.c
+@@ -6,6 +6,7 @@
+ #include "extensions.h"
+ #include "extensions_parameter_overrides.h"
+ #include "fdw.h"
++#include "origin_extensions.h"
+ #include "permission_hints.h"
+ #include "policy_grants.h"
+ #include "privileged_extensions.h"
+@@ -352,43 +353,9 @@
+ 
+   const utility_hook_args args = UTILITY_HOOK_ARGS(prev_hook);
+ 
+-  const extension_policy ext_policy = {
+-    .superuser             = supautils_superuser,
+-    .privileged_role       = privileged_role,
+-    .privileged_extensions = privileged_extensions,
+-    .custom_scripts_path   = extension_custom_scripts_path,
+-    .default_schema        = default_extension_install_schema,
+-    .overrides             = epos,
+-    .total_overrides       = total_epos,
+-    .restrict_versions     = restrict_extension_versions,
+-  };
+-
+-  const role_policy roles = {
+-    .superuser                       = supautils_superuser,
+-    .privileged_role                 = privileged_role,
+-    .reserved_roles                  = reserved_roles,
+-    .reserved_memberships            = reserved_memberships,
+-    .privileged_role_allowed_configs = privileged_role_allowed_configs,
+-  };
+-
+-  const table_grant_policy table_grants = {
+-    .superuser                 = supautils_superuser,
+-    .policy_grants             = pgs,
+-    .total_policy_grants       = total_pgs,
+-    .drop_trigger_grants       = dtgs,
+-    .total_drop_trigger_grants = total_dtgs,
+-  };
+-
+-  const privileged_role_policy privileged = {
+-    .superuser       = supautils_superuser,
+-    .privileged_role = privileged_role,
+-    .allowed_configs = privileged_role_allowed_configs,
+-  };
+-
+-  if (handle_extension_stmt(utility_stmt, &args, &ext_policy)) return;
+-  if (handle_role_stmt(utility_stmt, &args, &roles)) return;
+-  if (handle_table_grant_stmt(utility_stmt, &args, &table_grants)) return;
+-  if (handle_privileged_role_stmt(utility_stmt, &args, &privileged)) return;
++  if (origin_handle_extension_stmt(utility_stmt, &args, privileged_role,
++                                   privileged_extensions))
++    return;
+ 
+   /* Chain to previously defined hooks */
+   run_prev_utility_hook(&args);
