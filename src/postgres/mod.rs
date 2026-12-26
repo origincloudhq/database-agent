@@ -283,6 +283,9 @@ impl PostgresEngine {
              logging_collector = off\n\
              log_destination = 'stderr'\n\
              log_line_prefix = '%m [%p] %q%u@%d '\n\
+             # An error's message stays in the log, the statement that failed does not: a\n\
+             # failed ALTER ROLE ... PASSWORD would write the password there.\n\
+             log_min_error_statement = panic\n\
              {includes}\n",
             socket = params::quote(&self.settings.run_dir.to_string_lossy()),
         )

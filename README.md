@@ -108,6 +108,13 @@ text as the client sent it, without bound values, as the server's error messages
 default. That text includes every literal written into the statement, a plain-text
 password of `ALTER ROLE ... PASSWORD` among them.
 
+The agent sets `log_min_error_statement = panic` itself, for every major version, and the
+customer cannot change it. PostgreSQL's default, `error`, writes the text of every failed
+statement to the log, and the platform collects that log: a failed
+`ALTER ROLE ... PASSWORD '...'` (a typo in the role's name is enough) would leave the
+password there in plain text. With `panic` the log keeps the error's message, so that a
+customer sees what failed, but not the statement that failed.
+
 `max_prepared_transactions` is on the lists with the memory settings. An abandoned
 prepared transaction holds its locks and holds back vacuum. While one is open, the value
 must stay at least the number of open ones, or the engine does not start until it is set
