@@ -480,6 +480,34 @@ fn no_log_line_and_no_statistics_view_holds_the_password_hash() {
 
 #[test]
 #[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn a_failed_statements_text_is_not_in_the_log() {
+    let c = started();
+    let secret = "pw-of-a-failed-statement-7f3a";
+    // A typo in the role's name: the statement fails, and carries a password.
+    let failed = c.admin_sql(
+        PASSWORD_A,
+        &format!("ALTER ROLE no_such_rolle PASSWORD '{secret}'"),
+    );
+    assert!(!failed.ok);
+    // A second kind of failure, at run time: its message does not repeat the literal.
+    let failed = c.admin_sql(PASSWORD_A, &format!("SELECT 1/0, '{secret}'"));
+    assert!(!failed.ok);
+
+    let log = c.logs();
+    // The log talks about the failure: the check below looked at a log that would show it.
+    assert!(
+        log.contains("no_such_rolle") && log.contains("division by zero"),
+        "the errors were not logged:\n{log}"
+    );
+    assert!(
+        !log.contains(secret),
+        "the log holds a failed statement's text:\n{log}"
+    );
+    assert!(!log.contains("STATEMENT:"), "{log}");
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
 fn the_customers_settings_do_not_stop_the_agents_own_work() {
     // None of them is the customer's to set: the superuser does. They are in
     // force at the next start, when the agent creates the extensions and the admin.
