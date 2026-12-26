@@ -701,3 +701,97 @@ fn the_agent_keeps_its_connections_when_the_customers_take_all_theirs() {
         "{log}"
     );
 }
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn the_database_service_drives_the_engine_and_hears_how_it_is() {
+    const VALUE: &str = "7777kB";
+    let desired = |max: u32, work_mem: &str, more: &str| {
+        format!(
+            r#"{{"engine":"postgresql","engine_version":"{}","parameters":{{"max_connections":{max},"work_mem":"{work_mem}"{more}}}}}"#,
+            major()
+        )
+    };
+    let stub = Stub::start();
+    // Declared after the stub, so removed before it: the stub's network must be empty.
+    let c = Container::run_with(
+        &Options {
+            config: r#"{"service":{"endpoint":"https://stub:8443","metadata_endpoint":"http://stub:8080"}}"#,
+            env: &[],
+        },
+        &stub.agent_args(),
+    );
+
+    // The first start waits: no cluster is made while the service says nothing.
+    stub.wait_report(0, &[r#""state":"stopped""#, r#""health":"unavailable""#]);
+    assert_eq!(c.runs(), 0, "{}", c.logs());
+    assert!(!c.logs().contains("step=initdb"), "{}", c.logs());
+
+    stub.desire(&desired(150, VALUE, ""));
+    c.wait_runs(1);
+    let show = |what: &str| {
+        c.superuser_sql(&format!("SHOW {what}"))
+            .stdout
+            .trim()
+            .to_owned()
+    };
+    assert_eq!(show("max_connections"), "150");
+    assert_eq!(show("work_mem"), VALUE);
+    let minor = format!(r#""engine_minor_version":"{}."#, major());
+    stub.wait_report(
+        0,
+        &[r#""state":"running""#, r#""health":"healthy""#, &minor],
+    );
+
+    // One parameter is applied, the other waits for a restart and is named.
+    stub.desire(&desired(160, "9MB", ""));
+    stub.wait_report(0, &[r#""pending_restart":["max_connections"]"#]);
+    assert_eq!(show("work_mem"), "9MB");
+    assert_eq!(show("max_connections"), "150");
+
+    // A refused one changes nothing, and the report says the engine is not as desired.
+    stub.desire(&desired(160, "9MB", r#","listen_addresses":"10.1.2.3""#));
+    stub.wait_report(0, &[r#""health":"degraded""#]);
+    assert_eq!(show("work_mem"), "9MB");
+    assert!(c.running());
+    assert!(!c.logs().contains("10.1.2.3"), "{}", c.logs());
+
+    // The service goes away: the engine runs on, and a restart needs no desired state.
+    stub.stop();
+    c.stop();
+    c.start();
+    c.wait_runs(2);
+    assert_eq!(show("max_connections"), "160");
+    assert_eq!(show("work_mem"), "9MB");
+    assert!(!c.logs().contains("stub-token"), "{}", c.logs());
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn a_stop_is_reported() {
+    let stub = Stub::start();
+    stub.desire(&format!(
+        r#"{{"engine":"postgresql","engine_version":"{}","parameters":{{}}}}"#,
+        major()
+    ));
+    let c = Container::run_with(
+        &Options {
+            config: r#"{"service":{"endpoint":"https://stub:8443","metadata_endpoint":"http://stub:8080"}}"#,
+            env: &[],
+        },
+        &stub.agent_args(),
+    );
+    c.wait_runs(1);
+    stub.wait_report(0, &[r#""state":"running""#]);
+    let took = c.stop();
+    assert!(took.as_secs() < 20, "the stop took {took:?}");
+    assert_eq!(c.exit_code(), 0, "{}", c.logs());
+    assert!(
+        stub.reports()
+            .last()
+            .unwrap()
+            .contains(r#""state":"stopped""#),
+        "{:?}",
+        stub.reports()
+    );
+}

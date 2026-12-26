@@ -1,11 +1,13 @@
-//! What drives the agent until the managed database service does: a JSON file.
+//! The agent's configuration: a JSON file. With `service`, the customer's
+//! parameters come from the managed database service and `parameters` is not read.
 //!
 //! ```json
 //! {
 //!   "instance": { "memory_mib": 4096, "vcpus": 2 },
 //!   "admin": { "user": "admin", "password_hash": "SCRAM-SHA-256$..." },
 //!   "parameters": { "max_connections": 200, "work_mem": "8MB" },
-//!   "backup": { "location": "s3://bucket/prefix", "environment": { "AWS_REGION": "..." } }
+//!   "backup": { "location": "s3://bucket/prefix", "environment": { "AWS_REGION": "..." } },
+//!   "service": { "endpoint": "https://..." }
 //! }
 //! ```
 //!
@@ -30,6 +32,22 @@ pub struct Config {
     #[serde(default)]
     pub parameters: BTreeMap<String, ParamValue>,
     pub backup: Option<BackupConfig>,
+    /// The managed database service. Without it the agent works from this file alone.
+    pub service: Option<ServiceConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceConfig {
+    /// The service's base URL, `https` only.
+    pub endpoint: String,
+    /// The instance's metadata service, where the agent gets its token.
+    #[serde(default = "default_metadata_endpoint")]
+    pub metadata_endpoint: String,
+}
+
+fn default_metadata_endpoint() -> String {
+    "http://169.254.169.254".to_owned()
 }
 
 #[derive(Deserialize)]

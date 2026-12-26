@@ -38,6 +38,23 @@ const SQL_TIMEOUT: Duration = Duration::from_secs(30);
 /// The extensions created in every database, and so in every new one.
 const PRELOADED_EXTENSIONS: &[&str] = &["pg_stat_statements"];
 
+/// Marks a refusal in the engine's words, until `without_values` replaces them.
+const ENGINE_REFUSED: &str = "engine: ";
+
+/// Says which of `parameters` the engine's message names, and nothing else of it.
+fn without_values(message: &str, parameters: &Parameters) -> String {
+    let named: Vec<&str> = parameters
+        .keys()
+        .filter(|name| message.contains(&format!("\"{name}\"")))
+        .map(String::as_str)
+        .collect();
+    if named.is_empty() {
+        "the engine refuses these parameters".to_owned()
+    } else {
+        format!("the engine refuses the parameter {}", named.join(", "))
+    }
+}
+
 /// The message of the line the engine refused with, without its time and process id.
 fn refusal(stderr: &str) -> String {
     let lines = || stderr.lines().filter(|l| !l.trim().is_empty());
@@ -114,6 +131,34 @@ impl PostgresEngine {
             Some(Err(e)) if e.raw_os_error() == Some(libc::ECHILD) => Ok(false),
             Some(Err(e)) => Err(Error::io("wait for postgres")(e)),
         }
+    }
+
+    /// Whether the volume holds a cluster of this image's version.
+    pub fn has_cluster(&self) -> bool {
+        self.data_dir().join("PG_VERSION").exists()
+    }
+
+    /// The engine's state alone, cheaper than `status`.
+    pub fn run_state(&self) -> Result<RunState> {
+        Ok(match self.client().ready() {
+            Readiness::Ready => RunState::Running,
+            Readiness::Starting => RunState::Starting,
+            Readiness::Down if self.postmaster_runs()? => RunState::Starting,
+            Readiness::Down => RunState::Stopped,
+        })
+    }
+
+    /// The version of the engine's program, which needs no running engine.
+    pub fn program_version(&self) -> Result<String> {
+        let mut cmd = self.client().command("postgres");
+        cmd.arg("--version");
+        let out = crate::proc::run(cmd, None, Duration::from_secs(10))?;
+        // "postgres (PostgreSQL) 18.4 (Debian ...)"
+        out.stdout
+            .split_whitespace()
+            .nth(2)
+            .map(str::to_owned)
+            .ok_or_else(|| Error::Engine("postgres --version did not name a version".into()))
     }
 
     fn version_dir(&self) -> PathBuf {
@@ -363,22 +408,29 @@ impl PostgresEngine {
             let connections = value("max_connections")?;
             let reserved =
                 value("superuser_reserved_connections")? + value("reserved_connections")?;
+            // No value of a parameter is in an error.
             if reserved >= connections {
-                return Err(Error::Invalid(format!(
-                    "max_connections ({connections}) must be more than the {reserved} reserved connections"
-                )));
+                return Err(Error::Invalid(
+                    "max_connections must be more than the reserved connections".into(),
+                ));
             }
             // The rest is for the sessions' own memory and the system.
             let limit = self.instance.memory_mib * 8 / 10;
             if shared > limit {
                 return Err(Error::Invalid(format!(
-                    "these settings need {shared} MB of shared memory, this instance allows {limit} MB"
+                    "these settings need more shared memory than the {limit} MB this instance allows"
                 )));
             }
             Ok(())
         });
         let _ = fs::remove_dir_all(&scratch);
-        checked
+        checked.map_err(|e| match e {
+            // The engine's message can quote a value: only the names are kept.
+            Error::Invalid(m) if m.starts_with(ENGINE_REFUSED) => {
+                Error::Invalid(without_values(&m, parameters))
+            }
+            e => e,
+        })
     }
 
     fn make_scratch(&self, scratch: &Path, parameters: &Parameters) -> Result<()> {
@@ -419,7 +471,10 @@ impl PostgresEngine {
                 Error::Engine(format!("postgres -C {name} did not answer with a number"))
             });
         }
-        Err(Error::Invalid(refusal(&out.stderr)))
+        Err(Error::Invalid(format!(
+            "{ENGINE_REFUSED}{}",
+            refusal(&out.stderr)
+        )))
     }
 
     fn wait_exit(child: &mut Child, limit: Duration) -> Result<Option<std::process::ExitStatus>> {
@@ -690,6 +745,18 @@ mod tests {
                       2026-01-01 00:00:00 UTC [7] FATAL:  invalid value\n";
         assert_eq!(refusal(stderr), "invalid value");
         assert_eq!(refusal("postgres: oh no\n"), "postgres: oh no");
+    }
+
+    #[test]
+    fn a_refusal_names_the_parameter_and_not_its_value() {
+        let parameters: Parameters = [("work_mem".into(), "hunter2".into())].into();
+        let said = without_values(
+            r#"engine: invalid value for parameter "work_mem": "hunter2""#,
+            &parameters,
+        );
+        assert_eq!(said, "the engine refuses the parameter work_mem");
+        let said = without_values("engine: something about hunter2", &parameters);
+        assert!(!said.contains("hunter2"), "{said}");
     }
 
     #[test]

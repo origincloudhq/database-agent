@@ -3,8 +3,18 @@
 use crate::error::{Error, Result};
 use std::io::{Read, Write};
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::{PoisonError, RwLock, RwLockReadGuard};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// Held for reading while a program this module started has not been waited
+/// for. As process 1 the agent reaps orphans only while it holds this for
+/// writing: otherwise it would take the status of a program another thread runs.
+pub static CHILDREN: RwLock<()> = RwLock::new(());
+
+fn running() -> RwLockReadGuard<'static, ()> {
+    CHILDREN.read().unwrap_or_else(PoisonError::into_inner)
+}
 
 pub struct Output {
     pub status: ExitStatus,
@@ -23,6 +33,7 @@ pub fn run(mut cmd: Command, stdin: Option<&[u8]>, timeout: Duration) -> Result<
     })
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
+    let _running = running();
     let mut child = cmd.spawn().map_err(Error::io(format!("start {name}")))?;
 
     if let (Some(bytes), Some(mut pipe)) = (stdin, child.stdin.take()) {

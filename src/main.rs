@@ -75,9 +75,14 @@ fn dispatch(args: &[String], signals: &Signals) -> Result<u8> {
             } else {
                 std::fs::read_to_string(path).map_err(Error::io(format!("read {path}")))?
             };
+            // serde_json's message quotes values: only the position is kept.
             let values: BTreeMap<String, ParamValue> =
                 serde_json::from_str(&text).map_err(|e| {
-                    Error::Invalid(format!("the parameters are not a JSON object: {e}"))
+                    Error::Invalid(format!(
+                        "the parameters are not a JSON object of booleans, numbers and strings (line {}, column {})",
+                        e.line(),
+                        e.column()
+                    ))
                 })?;
             let parameters = values.into_iter().map(|(k, v)| (k, v.to_text())).collect();
             print_json(&engine.apply_parameters(&parameters)?)

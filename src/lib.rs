@@ -11,6 +11,7 @@ pub mod postgres;
 pub mod privs;
 pub mod proc;
 pub mod scram;
+pub mod service;
 pub mod settings;
 pub mod signals;
 pub mod walg;

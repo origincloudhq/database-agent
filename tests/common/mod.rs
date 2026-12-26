@@ -183,6 +183,11 @@ pub struct Options<'a> {
 impl Container {
     /// Starts a container of the image: the agent is process 1, `/dev/shm` is 64 MiB as on the container OS.
     pub fn run(opts: &Options) -> Container {
+        Container::run_with(opts, &[])
+    }
+
+    /// As `run`, with `extra` arguments of `docker run`.
+    pub fn run_with(opts: &Options, extra: &[String]) -> Container {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         let name = format!("odb-test-{}-{n}", std::process::id());
         let config_file = std::env::temp_dir().join(format!("{name}.json"));
@@ -211,6 +216,7 @@ impl Container {
         for (k, v) in opts.env {
             args.extend(["-e".into(), format!("{k}={v}")]);
         }
+        args.extend_from_slice(extra);
         let mut container = Container {
             name: name.clone(),
             volume,
@@ -484,4 +490,109 @@ impl Drop for Container {
 
 pub fn config_with(hash: &str, parameters: &str) -> String {
     format!(r#"{{"admin":{{"password_hash":"{hash}"}},"parameters":{parameters}}}"#)
+}
+
+/// Python's official image, for the stub of the services.
+const STUB_IMAGE: &str =
+    "python:3.13-alpine@sha256:2dafa4c95926379dcc636436837cce19e084c7c42cf65f141e011529febca06e";
+
+/// The stub of the metadata and the database service (tests/fixtures/stub.py),
+/// on a network of its own, which the agent's container joins.
+pub struct Stub {
+    name: String,
+    dir: PathBuf,
+}
+
+impl Stub {
+    pub fn start() -> Stub {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let name = format!("odb-stub-{}-{n}", std::process::id());
+        let dir = std::env::temp_dir().join(&name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let signed = rcgen::generate_simple_self_signed(vec!["stub".into()]).unwrap();
+        std::fs::write(dir.join("cert.pem"), signed.cert.pem()).unwrap();
+        std::fs::write(dir.join("key.pem"), signed.signing_key.serialize_pem()).unwrap();
+        std::fs::write(dir.join("stub.py"), include_str!("../fixtures/stub.py")).unwrap();
+        let stub = Stub { name, dir };
+        let out = docker(&["network", "create", &stub.name]);
+        assert!(out.ok, "docker network create failed: {}", out.stderr);
+        let mount = format!("{}:/stub:ro", stub.dir.display());
+        let out = docker(&[
+            "run",
+            "-d",
+            "--name",
+            &stub.name,
+            "--network",
+            &stub.name,
+            "--network-alias",
+            "stub",
+            "-v",
+            &mount,
+            STUB_IMAGE,
+            "python",
+            "/stub/stub.py",
+        ]);
+        assert!(out.ok, "the stub did not start: {}", out.stderr);
+        stub
+    }
+
+    /// The `docker run` arguments that let the agent reach and trust the stub.
+    pub fn agent_args(&self) -> Vec<String> {
+        vec![
+            "--network".into(),
+            self.name.clone(),
+            "-v".into(),
+            format!("{}:/stub-ca.pem:ro", self.dir.join("cert.pem").display()),
+            "-e".into(),
+            "SSL_CERT_FILE=/stub-ca.pem".into(),
+        ]
+    }
+
+    pub fn desire(&self, desired: &str) {
+        let next = self.dir.join("desired.next");
+        std::fs::write(&next, desired).unwrap();
+        std::fs::rename(next, self.dir.join("desired.json")).unwrap();
+    }
+
+    pub fn reports(&self) -> Vec<String> {
+        docker(&["logs", &self.name])
+            .stdout
+            .lines()
+            .filter_map(|l| l.strip_prefix("report ").map(str::to_owned))
+            .collect()
+    }
+
+    /// Waits for a report, after the first `skip`, that holds all of `parts`.
+    pub fn wait_report(&self, skip: usize, parts: &[&str]) {
+        let deadline = Instant::now() + Duration::from_secs(90);
+        while !self
+            .reports()
+            .iter()
+            .skip(skip)
+            .any(|r| parts.iter().all(|p| r.contains(p)))
+        {
+            assert!(
+                Instant::now() < deadline,
+                "no report with {parts:?}: {:?}",
+                self.reports()
+            );
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
+    /// The service goes away.
+    pub fn stop(&self) {
+        docker(&["stop", "-t", "1", &self.name]);
+    }
+}
+
+impl Drop for Stub {
+    fn drop(&mut self) {
+        if std::env::var("ORIGIN_DB_TEST_KEEP").is_ok() {
+            return;
+        }
+        docker(&["rm", "-f", &self.name]);
+        docker(&["network", "rm", &self.name]);
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
 }
