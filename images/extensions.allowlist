@@ -1,6 +1,8 @@
 # The extensions the engine images offer. Only these are installed: the image
 # build removes every other extension's files (images/Dockerfile), and the
-# image tests fail when the engine lists one that is not here.
+# image tests fail when the engine lists one that is not here. The admin can
+# create each of them: the agent gives supautils this list (src/postgres/mod.rs),
+# and every name here is in both images.
 #
 # PostgreSQL's own contrib modules that a database owner may create without
 # being a superuser ("trusted"):
@@ -28,13 +30,11 @@ uuid-ossp
 pg_stat_statements
 # pgvector
 vector
-# PostGIS, with what it needs
+# PostGIS, with what it needs. Not postgis_topology: it installs into a schema of
+# its own, `topology`, which the admin could have made before, so its scripts
+# cannot be kept from the admin's objects.
 postgis
 postgis_raster
 postgis_sfcgal
-postgis_topology
-postgis_tiger_geocoder
-address_standardizer
-address_standardizer_data_us
 # The procedural language every database has
 plpgsql

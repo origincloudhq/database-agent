@@ -55,6 +55,25 @@ fn without_values(message: &str, parameters: &Parameters) -> String {
     }
 }
 
+/// The role whose members supautils lets create the allowlisted extensions,
+/// as the superuser. The admin is its one member.
+const EXTENSIONS_ROLE: &str = "origin_extensions";
+
+/// The schema every extension is installed in: the superuser's, so that the
+/// scripts run nothing someone else put there. images/supautils/ holds it too.
+const EXTENSIONS_SCHEMA: &str = "extensions";
+
+/// The extensions the images offer, the one list of them. The image build reads
+/// the same file.
+const ALLOWLIST: &str = include_str!("../../images/extensions.allowlist");
+
+fn allowlisted_extensions() -> impl Iterator<Item = &'static str> {
+    ALLOWLIST
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+}
+
 /// The message of the line the engine refused with, without its time and process id.
 fn refusal(stderr: &str) -> String {
     let lines = || stderr.lines().filter(|l| !l.trim().is_empty());
@@ -75,7 +94,7 @@ fn refusal(stderr: &str) -> String {
 fn validate_admin_user(user: &str) -> Result<()> {
     if user.is_empty()
         || user.len() > 63
-        || matches!(user, "postgres" | "public" | "none")
+        || matches!(user, "postgres" | "public" | "none" | EXTENSIONS_ROLE)
         || user.starts_with("pg_")
         || user.chars().any(|c| c == '$' || c.is_control())
     {
@@ -278,13 +297,19 @@ impl PostgresEngine {
              unix_socket_directories = {socket}\n\
              # The container's /dev/shm is 64 MiB.\n\
              dynamic_shared_memory_type = mmap\n\
-             shared_preload_libraries = 'pg_stat_statements'\n\
+             shared_preload_libraries = 'supautils, pg_stat_statements'\n\
+             # The admin creates the images' extensions through supautils.\n\
+             supautils.privileged_role = '{EXTENSIONS_ROLE}'\n\
+             supautils.privileged_extensions = {extensions}\n\
+             # Where supautils installs the extensions (images/supautils/).\n\
+             search_path = '\"$user\", public, {EXTENSIONS_SCHEMA}'\n\
              password_encryption = 'scram-sha-256'\n\
              logging_collector = off\n\
              log_destination = 'stderr'\n\
              log_line_prefix = '%m [%p] %q%u@%d '\n\
              {includes}\n",
             socket = params::quote(&self.settings.run_dir.to_string_lossy()),
+            extensions = params::quote(&allowlisted_extensions().collect::<Vec<_>>().join(",")),
         )
     }
 
@@ -351,12 +376,20 @@ impl PostgresEngine {
 
     fn ensure_extensions(&self) -> Result<()> {
         let client = self.client();
+        let schema = quote_ident(EXTENSIONS_SCHEMA);
         for ext in PRELOADED_EXTENSIONS {
+            let ext = quote_ident(ext);
             // template1 first: every database made from now on has them.
             for db in ["template1", "postgres"] {
+                // The last statement moves what an earlier version made in `public`.
                 client.exec_in(
                     db,
-                    &format!("CREATE EXTENSION IF NOT EXISTS {}", quote_ident(ext)),
+                    &format!(
+                        "CREATE SCHEMA IF NOT EXISTS {schema};\n\
+                         GRANT USAGE ON SCHEMA {schema} TO PUBLIC;\n\
+                         CREATE EXTENSION IF NOT EXISTS {ext} SCHEMA {schema};\n\
+                         ALTER EXTENSION {ext} SET SCHEMA {schema};"
+                    ),
                     false,
                     SQL_TIMEOUT,
                 )?;
@@ -684,6 +717,16 @@ impl Engine for PostgresEngine {
         );
         self.client()
             .exec_in("postgres", &create, false, SQL_TIMEOUT)?;
+        let group = quote_ident(EXTENSIONS_ROLE);
+        let group_name = quote_literal(EXTENSIONS_ROLE);
+        // Without SET ROLE to it and without the ADMIN option: the admin cannot
+        // make anyone else a member.
+        let membership = format!(
+            "DO $do$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = {group_name}) THEN CREATE ROLE {group} NOLOGIN; END IF; END $do$;\n\
+             GRANT {group} TO {role} WITH INHERIT TRUE, SET FALSE;\n"
+        );
+        self.client()
+            .exec_in("postgres", &membership, false, SQL_TIMEOUT)?;
         // Apart, and as a secret: an error of this statement says nothing of its text.
         let password = format!(
             "ALTER ROLE {role} {attributes} PASSWORD {};\nGRANT pg_monitor TO {role};\n",
@@ -774,6 +817,18 @@ mod tests {
     }
 
     #[test]
+    fn the_allowlist_is_read() {
+        let names: Vec<&str> = allowlisted_extensions().collect();
+        for must in ["vector", "postgis", "uuid-ossp", "plpgsql"] {
+            assert!(names.contains(&must), "{must}");
+        }
+        assert!(names.iter().all(|n| {
+            n.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+        }));
+    }
+
+    #[test]
     fn admin_names() {
         assert!(validate_admin_user("app_owner").is_ok());
         assert!(validate_admin_user(&"a".repeat(63)).is_ok());
@@ -783,6 +838,7 @@ mod tests {
             "public",
             "none",
             "pg_monitor",
+            "origin_extensions",
             "a$do$b",
             "a\nb",
             &"a".repeat(64),

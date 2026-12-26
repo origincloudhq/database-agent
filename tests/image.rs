@@ -25,39 +25,19 @@ fn only_the_allowlisted_extensions_are_installed() {
         env: &[],
     });
     c.wait_runs(1);
-    let out = c.superuser_sql("SELECT name || ' ' || (SELECT bool_and(trusted) FROM pg_available_extension_versions v WHERE v.name = e.name) FROM pg_available_extensions e ORDER BY name");
+    let out = c.superuser_sql("SELECT name FROM pg_available_extensions ORDER BY name");
     assert!(out.ok, "{}", out.stderr);
     let allowed = allowlist();
     let mut found = BTreeSet::new();
-    // Not trusted: the extensions of the allowlist that need a superuser.
-    let needs_superuser = |n: &str| {
-        n == "pg_stat_statements"
-            || n == "vector"
-            || n.starts_with("postgis")
-            || n.starts_with("address_standardizer")
-    };
-    for line in out.stdout.lines() {
-        let (name, trusted) = line.split_once(' ').unwrap();
+    for name in out.stdout.lines() {
         assert!(
             allowed.contains(name),
             "{name} is installed and is not in images/extensions.allowlist"
         );
-        assert!(
-            trusted == "true" || needs_superuser(name),
-            "{name} needs a superuser, so it is not an extension a customer can create"
-        );
         found.insert(name.to_owned());
     }
-    for must in [
-        "plpgsql",
-        "pg_stat_statements",
-        "pg_trgm",
-        "pgcrypto",
-        "vector",
-        "postgis",
-    ] {
-        assert!(found.contains(must), "{must} is not installed");
-    }
+    // And the other way round: a name on the list is one the image has.
+    assert_eq!(found, allowed);
 }
 
 #[test]
@@ -115,6 +95,527 @@ fn pgvector_and_postgis_work() {
     assert_eq!(out.stdout.lines().collect::<Vec<_>>(), ["1", "POINT(1 2)"]);
 }
 
+/// The admin's own database, made by the admin.
+fn with_database() -> Container {
+    let c = Container::run(&Options {
+        config: &config_with(HASH_A, "{}"),
+        env: &[],
+    });
+    c.wait_runs(1);
+    let out = c.admin_sql(PASSWORD_A, "CREATE DATABASE appdb");
+    assert!(out.ok, "{}", out.stderr);
+    c
+}
+
+/// SQL of the admin in its database, which must work. Returns what it answered,
+/// without the command tags.
+fn admin(c: &Container, sql: &str) -> String {
+    let out = c.sql_as(
+        "admin",
+        PASSWORD_A,
+        "appdb",
+        &format!("\\set QUIET on\n{sql}"),
+    );
+    assert!(out.ok, "{sql}: {}", out.stderr);
+    out.stdout.trim().to_owned()
+}
+
+/// SQL that the engine must refuse, saying `why`.
+fn refused(c: &Container, user: &str, password: &str, sql: &str, why: &str) {
+    refused_in(c, "appdb", user, password, sql, why);
+}
+
+fn refused_in(c: &Container, database: &str, user: &str, password: &str, sql: &str, why: &str) {
+    let out = c.sql_as(user, password, database, sql);
+    assert!(!out.ok, "{user} could in {database}: {sql}");
+    assert!(
+        out.stderr.contains(why),
+        "{database}: {sql}: {}",
+        out.stderr
+    );
+}
+
+fn superuser(c: &Container, sql: &str) -> String {
+    let out = c.superuser_sql(sql);
+    assert!(out.ok, "{sql}: {}", out.stderr);
+    out.stdout.trim().to_owned()
+}
+
+#[test]
+#[ignore = "needs Docker and the built image"]
+fn the_admin_creates_every_allowlisted_extension() {
+    let c = with_database();
+    let available = admin(&c, "SELECT name FROM pg_available_extensions");
+    for name in available.lines() {
+        admin(
+            &c,
+            &format!("CREATE EXTENSION IF NOT EXISTS \"{name}\" CASCADE"),
+        );
+    }
+    let sorted = |names: &str| {
+        names
+            .lines()
+            .map(str::to_owned)
+            .collect::<BTreeSet<String>>()
+    };
+    assert_eq!(
+        sorted(&admin(&c, "SELECT extname FROM pg_extension")),
+        sorted(&available)
+    );
+    // All in the one schema, whatever brought them, but the language.
+    assert_eq!(
+        admin(
+            &c,
+            "SELECT DISTINCT extnamespace::regnamespace FROM pg_extension ORDER BY 1"
+        ),
+        "pg_catalog\nextensions"
+    );
+}
+
+#[test]
+#[ignore = "needs Docker and the built image"]
+fn the_admin_uses_updates_and_drops_pgvector_and_postgis() {
+    let c = with_database();
+    admin(&c, "CREATE EXTENSION vector; CREATE EXTENSION postgis");
+
+    admin(
+        &c,
+        "CREATE TABLE items (embedding vector(3)); \
+         CREATE INDEX items_hnsw ON items USING hnsw (embedding vector_l2_ops); \
+         INSERT INTO items VALUES ('[1,2,3]'), ('[9,9,9]')",
+    );
+    assert_eq!(
+        admin(
+            &c,
+            "SET enable_seqscan = off; SELECT embedding FROM items ORDER BY embedding <-> '[1,2,4]' LIMIT 1"
+        ),
+        "[1,2,3]"
+    );
+    assert_eq!(
+        admin(&c, "SELECT ST_Distance(ST_Point(0, 0), ST_Point(3, 4))"),
+        "5"
+    );
+
+    // As the library says: the superuser's, not the admin's.
+    assert_eq!(
+        admin(
+            &c,
+            "SELECT DISTINCT pg_get_userbyid(extowner) FROM pg_extension WHERE extname IN ('vector', 'postgis') \
+             UNION SELECT pg_get_userbyid(typowner) FROM pg_type WHERE typname IN ('vector', 'geometry') \
+             UNION SELECT pg_get_userbyid(proowner) FROM pg_proc WHERE proname IN ('st_distance', 'l2_distance') \
+             UNION SELECT pg_get_userbyid(relowner) FROM pg_class WHERE relname = 'spatial_ref_sys'"
+        ),
+        "postgres"
+    );
+
+    admin(
+        &c,
+        "ALTER EXTENSION vector UPDATE; ALTER EXTENSION postgis UPDATE",
+    );
+    // Both are at their newest version, so make each run a script: PostGIS its
+    // whole upgrade script, by way of its version `ANY`, and pgvector one of
+    // the test's own, which the update runs as the superuser too.
+    admin(
+        &c,
+        "ALTER EXTENSION postgis UPDATE TO 'ANY'; ALTER EXTENSION postgis UPDATE",
+    );
+    let dir = format!("/usr/share/postgresql/{}/extension", major());
+    let version = admin(
+        &c,
+        "SELECT extversion FROM pg_extension WHERE extname = 'vector'",
+    );
+    let out = docker(&[
+        "exec",
+        "-u",
+        "root",
+        &c.name,
+        "sh",
+        "-c",
+        &format!(
+            "echo \"CREATE FUNCTION added_by_update() RETURNS int LANGUAGE sql RETURN 1; \
+              CREATE TABLE seen AS SELECT current_setting('search_path') AS path; GRANT SELECT ON seen TO PUBLIC;\" \
+              > {dir}/vector--{version}--test.sql"
+        ),
+    ]);
+    assert!(out.ok, "{}", out.stderr);
+    admin(&c, "ALTER EXTENSION vector UPDATE TO 'test'");
+    assert_eq!(
+        admin(
+            &c,
+            "SELECT extversion, pg_get_userbyid(proowner) FROM pg_extension, pg_proc \
+             WHERE extname = 'vector' AND proname = 'added_by_update'"
+        ),
+        "test|postgres"
+    );
+    // What the script looked in: the schema no one else writes to, and the
+    // session's temporary objects, of which it may have none.
+    assert_eq!(admin(&c, "SELECT path FROM seen"), "extensions, pg_temp");
+    assert_eq!(
+        admin(&c, "SELECT ST_Distance(ST_Point(0, 0), ST_Point(3, 4))"),
+        "5"
+    );
+
+    admin(
+        &c,
+        "DROP TABLE items; DROP EXTENSION vector; DROP EXTENSION postgis",
+    );
+    assert_eq!(
+        admin(
+            &c,
+            "SELECT count(*) FROM pg_extension WHERE extname IN ('vector', 'postgis')"
+        ),
+        "0"
+    );
+}
+
+#[test]
+#[ignore = "needs Docker and the built image"]
+fn only_the_admin_and_only_for_the_allowlist() {
+    let c = with_database();
+    // An extension that is installed and needs a superuser, but is not on the list.
+    let dir = format!("/usr/share/postgresql/{}/extension", major());
+    let out = docker(&[
+        "exec",
+        "-u",
+        "root",
+        &c.name,
+        "sh",
+        "-c",
+        &format!(
+            "echo \"default_version = '1'\" > {dir}/unlisted.control && echo 'SELECT 1' > {dir}/unlisted--1.sql"
+        ),
+    ]);
+    assert!(out.ok, "{}", out.stderr);
+    refused(
+        &c,
+        "admin",
+        PASSWORD_A,
+        "CREATE EXTENSION unlisted",
+        "permission denied to create extension",
+    );
+
+    // Another role, though it owns the database, gets nothing through the library.
+    admin(
+        &c,
+        "CREATE ROLE app LOGIN PASSWORD 'x'; CREATE EXTENSION vector",
+    );
+    let out = c.superuser_sql("ALTER DATABASE appdb OWNER TO app");
+    assert!(out.ok, "{}", out.stderr);
+    refused(
+        &c,
+        "app",
+        "x",
+        "CREATE EXTENSION postgis",
+        "permission denied to create extension",
+    );
+    refused(&c, "app", "x", "DROP EXTENSION vector", "must be owner");
+}
+
+#[test]
+#[ignore = "needs Docker and the built image"]
+fn the_admin_acts_on_extensions_only_in_its_own_databases() {
+    let c = with_database();
+    superuser(
+        &c,
+        "CREATE ROLE other; CREATE DATABASE theirs OWNER other; \\c theirs\n \
+         CREATE EXTENSION vector SCHEMA extensions",
+    );
+    for database in ["postgres", "template1", "theirs"] {
+        for (sql, why) in [
+            (
+                "CREATE EXTENSION postgis",
+                "permission denied to create extension",
+            ),
+            ("DROP EXTENSION pg_stat_statements", "must be owner"),
+            ("DROP EXTENSION pg_stat_statements CASCADE", "must be owner"),
+            ("ALTER EXTENSION pg_stat_statements UPDATE", "must be owner"),
+            (
+                "ALTER EXTENSION pg_stat_statements SET SCHEMA extensions",
+                "permission denied for schema extensions",
+            ),
+            (
+                "COMMENT ON EXTENSION pg_stat_statements IS 'mine'",
+                "must be owner",
+            ),
+            ("DROP EXTENSION plpgsql CASCADE", "must be owner"),
+        ] {
+            refused_in(&c, database, "admin", PASSWORD_A, sql, why);
+        }
+        let out = c.superuser_sql(&format!(
+            "\\c {database}\n SELECT count(*) FROM pg_extension WHERE extname = 'pg_stat_statements'"
+        ));
+        assert_eq!(out.stdout.trim(), "1", "{database}: {}", out.stderr);
+    }
+    refused_in(
+        &c,
+        "theirs",
+        "admin",
+        PASSWORD_A,
+        "DROP EXTENSION vector",
+        "must be owner",
+    );
+    // In its own database they are the admin's to drop, this one as well.
+    admin(&c, "DROP EXTENSION pg_stat_statements");
+}
+
+/// A cluster of an earlier version, which made the statistics in `public`.
+#[test]
+#[ignore = "needs Docker and the built image"]
+fn statistics_in_public_are_moved_at_the_start() {
+    let c = with_database();
+    superuser(&c, "ALTER EXTENSION pg_stat_statements SET SCHEMA public");
+    c.stop();
+    c.start();
+    c.wait_runs(2);
+    assert_eq!(
+        superuser(
+            &c,
+            "SELECT extnamespace::regnamespace FROM pg_extension WHERE extname = 'pg_stat_statements'"
+        ),
+        "extensions"
+    );
+}
+
+#[test]
+#[ignore = "needs Docker and the built image"]
+fn no_script_of_an_extension_runs_where_the_caller_can_put_objects() {
+    let c = with_database();
+    admin(&c, "CREATE EXTENSION vector");
+
+    // The extensions' schema is not the admin's to write to or to take over.
+    for (sql, why) in [
+        ("CREATE TABLE extensions.planted ()", "permission denied"),
+        (
+            "CREATE FUNCTION extensions.planted() RETURNS int LANGUAGE sql RETURN 1",
+            "permission denied",
+        ),
+        (
+            "CREATE TYPE extensions.planted AS (i int)",
+            "permission denied",
+        ),
+        ("ALTER SCHEMA extensions RENAME TO mine", "must be owner"),
+        ("ALTER SCHEMA extensions OWNER TO admin", "must be owner"),
+        ("DROP SCHEMA extensions CASCADE", "must be owner"),
+    ] {
+        refused(&c, "admin", PASSWORD_A, sql, why);
+    }
+    admin(&c, "GRANT CREATE ON SCHEMA extensions TO admin");
+    assert_eq!(
+        admin(&c, "SELECT has_schema_privilege('extensions', 'CREATE')"),
+        "f"
+    );
+
+    // Nor can a statement choose another schema.
+    for sql in [
+        "CREATE EXTENSION postgis SCHEMA public",
+        "CREATE EXTENSION postgis WITH SCHEMA public CASCADE",
+        "ALTER EXTENSION vector SET SCHEMA public",
+    ] {
+        refused(&c, "admin", PASSWORD_A, sql, "installed in schema");
+    }
+
+    // The session's temporary objects are on a script's path: neither a create
+    // nor an update runs while there are any.
+    for planted in [
+        "CREATE TEMP TABLE planted ()",
+        "CREATE TYPE pg_temp.planted AS (i int)",
+        "CREATE DOMAIN pg_temp.planted AS int",
+    ] {
+        for sql in ["CREATE EXTENSION postgis", "ALTER EXTENSION vector UPDATE"] {
+            let sql = format!("{planted}; {sql}");
+            refused(&c, "admin", PASSWORD_A, &sql, "temporary objects");
+        }
+    }
+    admin(
+        &c,
+        "CREATE TEMP TABLE planted (); DISCARD TEMP; ALTER EXTENSION vector UPDATE",
+    );
+
+    // An extension in a schema the admin can write to, here the superuser's
+    // work, is not updated there; the admin can move it where it belongs.
+    superuser(&c, "\\c appdb\n CREATE EXTENSION pg_trgm SCHEMA public");
+    refused(
+        &c,
+        "admin",
+        PASSWORD_A,
+        "ALTER EXTENSION pg_trgm UPDATE",
+        "not the superuser's alone",
+    );
+    admin(
+        &c,
+        "ALTER EXTENSION pg_trgm SET SCHEMA extensions; ALTER EXTENSION pg_trgm UPDATE",
+    );
+
+    // A database without the schema, where the admin makes one of that name.
+    admin(&c, "CREATE DATABASE bare TEMPLATE template0");
+    let out = c.sql_as("admin", PASSWORD_A, "bare", "CREATE SCHEMA extensions");
+    assert!(out.ok, "{}", out.stderr);
+    refused_in(
+        &c,
+        "bare",
+        "admin",
+        PASSWORD_A,
+        "CREATE EXTENSION vector",
+        "not the superuser's alone",
+    );
+    let out = c.sql_as(
+        "admin",
+        PASSWORD_A,
+        "bare",
+        "DROP SCHEMA extensions; CREATE EXTENSION vector; \
+         SELECT nspowner::regrole FROM pg_namespace WHERE nspname = 'extensions'",
+    );
+    assert!(out.ok, "{}", out.stderr);
+    assert!(out.stdout.contains("postgres"), "{}", out.stdout);
+
+    // Trusted extensions, whose scripts PostgreSQL runs as the superuser for
+    // any role that may create in the database: the same holds.
+    admin(
+        &c,
+        "CREATE ROLE app LOGIN PASSWORD 'x'; GRANT CREATE ON DATABASE appdb TO app",
+    );
+    let out = c.sql_as("app", "x", "appdb", "CREATE SCHEMA mine");
+    assert!(out.ok, "{}", out.stderr);
+    refused(
+        &c,
+        "app",
+        "x",
+        "CREATE EXTENSION citext SCHEMA mine",
+        "installed in schema",
+    );
+    refused(
+        &c,
+        "app",
+        "x",
+        "CREATE TEMP TABLE planted (); CREATE EXTENSION citext",
+        "temporary objects",
+    );
+    let out = c.sql_as("app", "x", "appdb", "CREATE EXTENSION citext");
+    assert!(out.ok, "{}", out.stderr);
+    refused(
+        &c,
+        "app",
+        "x",
+        "ALTER EXTENSION citext SET SCHEMA mine",
+        "installed in schema",
+    );
+}
+
+#[test]
+#[ignore = "needs Docker and the built image"]
+fn the_admin_gains_no_superuser_through_the_extensions_or_the_library() {
+    let c = with_database();
+    admin(
+        &c,
+        "CREATE EXTENSION vector; CREATE EXTENSION postgis; CREATE ROLE app",
+    );
+
+    // The extensions' objects are not the admin's to change or to add to.
+    for (sql, why) in [
+        (
+            "ALTER FUNCTION l2_distance(vector, vector) SECURITY DEFINER",
+            "must be owner",
+        ),
+        (
+            "CREATE OR REPLACE FUNCTION extensions.l2_distance(vector, vector) RETURNS float8 LANGUAGE sql AS 'SELECT 0::float8'",
+            "permission denied for schema extensions",
+        ),
+        ("ALTER TYPE vector OWNER TO admin", "must be owner"),
+        (
+            "ALTER TABLE spatial_ref_sys OWNER TO admin",
+            "must be owner",
+        ),
+        ("ALTER EXTENSION vector DROP TYPE vector", "must be owner"),
+        (
+            "CREATE FUNCTION c_function() RETURNS int AS 'vector', 'x' LANGUAGE c",
+            "permission denied for language c",
+        ),
+    ] {
+        refused(&c, "admin", PASSWORD_A, sql, why);
+    }
+
+    // The role the library goes by stays the admin's alone.
+    for sql in [
+        "SET ROLE postgres",
+        "SET ROLE origin_extensions",
+        "GRANT origin_extensions TO app",
+        "ALTER ROLE origin_extensions LOGIN",
+        "DROP ROLE origin_extensions",
+        "ALTER ROLE admin SUPERUSER",
+    ] {
+        refused(&c, "admin", PASSWORD_A, sql, "permission denied");
+    }
+
+    // The library's settings.
+    for (setting, why) in [
+        ("supautils.privileged_extensions", "cannot be changed now"),
+        ("supautils.privileged_role", "cannot be changed now"),
+        ("supautils.superuser", "cannot be changed now"),
+        (
+            "supautils.extension_custom_scripts_path",
+            "cannot be changed now",
+        ),
+        ("supautils.restrict_extension_versions", "permission denied"),
+        (
+            "supautils.default_extension_install_schema",
+            "permission denied",
+        ),
+    ] {
+        for sql in [
+            format!("SET {setting} = 'off'"),
+            format!("ALTER ROLE admin SET {setting} = 'off'"),
+            format!("ALTER DATABASE appdb SET {setting} = 'off'"),
+        ] {
+            refused(&c, "admin", PASSWORD_A, &sql, why);
+        }
+        refused(
+            &c,
+            "admin",
+            PASSWORD_A,
+            &format!("ALTER SYSTEM SET {setting} = 'off'"),
+            "permission denied",
+        );
+        let out = c.agent(
+            &["apply-parameters", "-"],
+            Some(&format!(r#"{{"{setting}":"off"}}"#)),
+        );
+        assert!(!out.ok, "{setting} was accepted");
+    }
+
+    // What the library would also do for its privileged role, and the images
+    // patch out: these stay the superuser's.
+    let out = c.superuser_sql(
+        "CREATE ROLE theirs LOGIN; \\c appdb\n CREATE TABLE t (i int); CREATE PUBLICATION theirs;",
+    );
+    assert!(out.ok, "{}", out.stderr);
+    for (sql, why) in [
+        ("ALTER ROLE theirs PASSWORD 'x'", "permission denied"),
+        ("ALTER ROLE app REPLICATION", "permission denied"),
+        ("ALTER PUBLICATION theirs ADD TABLE t", "must be owner"),
+        (
+            "CREATE PUBLICATION mine FOR ALL TABLES",
+            "must be superuser",
+        ),
+        ("CREATE FOREIGN DATA WRAPPER mine", "permission denied"),
+        (
+            "CREATE FUNCTION on_ddl() RETURNS event_trigger LANGUAGE plpgsql AS 'BEGIN END'; \
+             CREATE EVENT TRIGGER mine ON ddl_command_start EXECUTE FUNCTION on_ddl()",
+            "permission denied",
+        ),
+    ] {
+        refused(&c, "admin", PASSWORD_A, sql, why);
+    }
+    // The admin's own password stays the admin's to change.
+    admin(&c, "ALTER ROLE admin PASSWORD 'another one'");
+
+    assert_eq!(
+        c.superuser_sql("SELECT rolname FROM pg_roles WHERE rolsuper")
+            .stdout
+            .trim(),
+        "postgres"
+    );
+}
+
 #[test]
 #[ignore = "needs Docker and the built image"]
 fn the_image_has_the_agent_and_wal_g_and_few_layers() {
@@ -128,6 +629,19 @@ fn the_image_has_the_agent_and_wal_g_and_few_layers() {
         "{}",
         agent.stderr
     );
+    // supautils is a package, so that the image's SBOM lists it, with its license.
+    let package = docker(&[
+        "run",
+        "--rm",
+        "--entrypoint",
+        "dpkg-query",
+        &image,
+        "--show",
+        "--showformat=${Version}",
+        &format!("postgresql-{}-supautils", major()),
+    ]);
+    assert!(package.ok, "{}", package.stderr);
+    assert!(package.stdout.ends_with("+origin1"), "{}", package.stdout);
     // The container OS needs container-supervisor 0.2.1 or later for more than three.
     let layers = docker(&[
         "image",

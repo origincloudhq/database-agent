@@ -75,5 +75,7 @@ docker buildx build \
   --build-arg "WALG_VERSION=${WALG_VERSION}" \
   --build-arg "WALG_SHA256=${WALG_SHA256}" \
   --build-arg "SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}" \
+  --build-arg "SUPAUTILS_VERSION=${SUPAUTILS_VERSION}" \
+  --build-arg "SUPAUTILS_SHA256=${SUPAUTILS_SHA256}" \
   --output "${output}" \
   .
