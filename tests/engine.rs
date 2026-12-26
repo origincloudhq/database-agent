@@ -872,3 +872,59 @@ fn a_parameter_off_the_allowlist_is_refused_by_name() {
     );
     assert_eq!(c.superuser_sql("SHOW log_statement").stdout.trim(), "none");
 }
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn an_upgrade_keeps_what_an_open_prepared_transaction_needs() {
+    // What version 0.1.0 accepted and wrote: one name on the allowlist, one not.
+    let config = config_with(
+        HASH_A,
+        r#"{"max_prepared_transactions":10,"synchronous_commit":"local"}"#,
+    );
+    let c = Container::run(&Options {
+        config: &config_with(HASH_A, r#"{"max_prepared_transactions":10}"#),
+        env: &[],
+    });
+    c.wait_runs(1);
+    let prepared = c.superuser_sql(
+        "BEGIN; CREATE TABLE held (v int); PREPARE TRANSACTION 'open-across-the-upgrade'",
+    );
+    assert!(prepared.ok, "{}", prepared.stderr);
+
+    let file = format!(
+        "/var/lib/postgresql/{}/data/conf.d/20-parameters.conf",
+        major()
+    );
+    let written = docker(&[
+        "exec",
+        "-u",
+        "postgres",
+        &c.name,
+        "sh",
+        "-c",
+        &format!(
+            "printf '%s\\n' \"max_prepared_transactions = '10'\" \"synchronous_commit = 'local'\" > {file}"
+        ),
+    ]);
+    assert!(written.ok, "{}", written.stderr);
+    // The configuration file still holds the old set: it is refused as a whole.
+    std::fs::write(c.config_path(), config).unwrap();
+    c.stop();
+    c.start();
+    c.wait_runs(2);
+
+    let show = |what: &str| {
+        c.superuser_sql(&format!("SHOW {what}"))
+            .stdout
+            .trim()
+            .to_owned()
+    };
+    assert_eq!(show("max_prepared_transactions"), "10", "{}", c.logs());
+    assert_eq!(show("synchronous_commit"), "on");
+    assert!(
+        c.logs()
+            .contains(r#""synchronous_commit" is not on the allowlist"#)
+    );
+    let committed = c.superuser_sql("COMMIT PREPARED 'open-across-the-upgrade'");
+    assert!(committed.ok, "{}", committed.stderr);
+}

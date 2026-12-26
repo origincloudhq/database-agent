@@ -90,6 +90,7 @@
     "max_parallel_workers": "user",
     "max_parallel_workers_per_gather": "user",
     "max_pred_locks_per_transaction": "postmaster",
+    "max_prepared_transactions": "postmaster",
     "max_wal_size": "sighup",
     "max_worker_processes": "postmaster",
     "min_eager_agg_group_size": "user",

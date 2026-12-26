@@ -104,7 +104,17 @@ no setting that logs statements for being run or slow (`log_statement`,
 (`log_parameter_max_length*`), and not `log_min_error_statement`. `log_lock_waits`,
 `log_lock_failures` and `log_temp_files` are on them: their messages carry the statement's
 text as the client sent it, without bound values, as the server's error messages do by
-default.
+default. That text includes every literal written into the statement, a plain-text
+password of `ALTER ROLE ... PASSWORD` among them.
+
+`max_prepared_transactions` is on the lists with the memory settings. An abandoned
+prepared transaction holds its locks and holds back vacuum. While one is open, the value
+must stay at least the number of open ones, or the engine does not start until it is set
+again.
+
+Version 0.1.0 accepted more names than the lists hold, such as `search_path`, `TimeZone`
+and `synchronous_commit`. The first start of a later version removes them from
+`20-parameters.conf`, and says so in the log.
 
 To add a parameter:
 
