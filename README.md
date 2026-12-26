@@ -300,10 +300,23 @@ superuser:
 - `pg_stat_statements`, which the agent manages itself, is the superuser's in every
   database, the admin's own included: the admin can neither drop nor change it.
 
+**Restoring a dump.** The admin leaves the schema `extensions` and the agent's own
+`pg_stat_statements`, which new databases have from `template1`, out of it:
+
+```bash
+pg_dump --exclude-schema=extensions --exclude-extension=pg_stat_statements appdb
+```
+
+The dump still has the `CREATE EXTENSION` statements, and a database without the schema
+gets it with the first one, so it restores into a database made from `template0` or
+`template1`. A dump with the schema in it does not restore into one from `template0`:
+the admin would make `extensions` and own it, and the extensions are then refused.
+
 **Databases of version 0.2.0 and before** have extensions in `public`. The agent moves
 `pg_stat_statements` in `postgres` and `template1` at its start. Elsewhere, move an
 extension before updating it: `ALTER EXTENSION <name> SET SCHEMA extensions`. What
-names its objects with `public.` has to follow.
+names its objects with `public.` has to follow. This does not apply to
+`pg_stat_statements` in the admin's databases: the admin can neither move nor update it.
 
 Upstream, the library also lets its privileged role alter other roles and create event
 triggers, publications and foreign data wrappers. The images patch this out.

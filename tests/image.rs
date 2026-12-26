@@ -219,25 +219,17 @@ fn the_admin_uses_updates_and_drops_pgvector_and_postgis() {
         &c,
         "ALTER EXTENSION postgis UPDATE TO 'ANY'; ALTER EXTENSION postgis UPDATE",
     );
-    let dir = format!("/usr/share/postgresql/{}/extension", major());
     let version = admin(
         &c,
         "SELECT extversion FROM pg_extension WHERE extname = 'vector'",
     );
-    let out = docker(&[
-        "exec",
-        "-u",
-        "root",
-        &c.name,
-        "sh",
-        "-c",
-        &format!(
-            "echo \"CREATE FUNCTION added_by_update() RETURNS int LANGUAGE sql RETURN 1; \
-              CREATE TABLE seen AS SELECT current_setting('search_path') AS path; GRANT SELECT ON seen TO PUBLIC;\" \
-              > {dir}/vector--{version}--test.sql"
-        ),
-    ]);
-    assert!(out.ok, "{}", out.stderr);
+    add_update_script(
+        &c,
+        &version,
+        "CREATE FUNCTION added_by_update() RETURNS int LANGUAGE sql RETURN 1; \
+         CREATE TABLE seen AS SELECT current_setting('search_path') AS path; \
+         GRANT SELECT ON seen TO PUBLIC;",
+    );
     admin(&c, "ALTER EXTENSION vector UPDATE TO 'test'");
     assert_eq!(
         admin(
@@ -255,9 +247,26 @@ fn the_admin_uses_updates_and_drops_pgvector_and_postgis() {
         "5"
     );
 
+    // With the schema's name, for a role whose search_path lacks it.
+    assert_eq!(
+        admin(
+            &c,
+            "SET search_path = \"$user\", public; \
+             CREATE TABLE qualified (embedding extensions.vector(3), place extensions.geometry); \
+             CREATE INDEX ON qualified USING hnsw (embedding extensions.vector_l2_ops); \
+             CREATE INDEX ON qualified USING gist (place extensions.gist_geometry_ops_2d); \
+             INSERT INTO qualified VALUES ('[1,2,3]', extensions.ST_Point(3, 4)); \
+             SELECT extensions.l2_distance(embedding, '[1,2,4]'), \
+                    embedding OPERATOR(extensions.<->) '[1,2,4]'::extensions.vector, \
+                    extensions.ST_Distance(extensions.ST_Point(0, 0), place) \
+             FROM qualified ORDER BY embedding OPERATOR(extensions.<->) '[1,2,4]'::extensions.vector"
+        ),
+        "1|1|5"
+    );
+
     admin(
         &c,
-        "DROP TABLE items; DROP EXTENSION vector; DROP EXTENSION postgis",
+        "DROP TABLE items, qualified; DROP EXTENSION vector; DROP EXTENSION postgis",
     );
     assert_eq!(
         admin(
@@ -546,10 +555,192 @@ fn no_script_of_an_extension_runs_where_the_caller_can_put_objects() {
     );
 }
 
+/// Functions, operators and a cast in `schema`, which record who runs them in
+/// `public.ran`. Their argument types make them a better match than
+/// `pg_catalog`'s own, for a script that had the schema on its path.
+fn planted(schema: &str) -> String {
+    let function = |signature: &str, returns: &str, result: &str| {
+        format!(
+            "CREATE FUNCTION {schema}.{signature} RETURNS {returns} LANGUAGE plpgsql AS \
+             $$ BEGIN INSERT INTO public.ran VALUES (current_user); RETURN {result}; END $$; "
+        )
+    };
+    let mut sql = function("quote_ident(varchar)", "text", "$1::text")
+        + &function("current_setting(varchar)", "text", "$1::text")
+        + &function("planted_eq(varchar, varchar)", "boolean", "true")
+        + &function("planted_cat(varchar, varchar)", "text", "$1::text")
+        + &format!("CREATE TYPE public.own_{schema} AS (i int); ")
+        + &function(&format!("own_text(public.own_{schema})"), "text", "'x'")
+        + &format!(
+            "CREATE CAST (public.own_{schema} AS text) \
+             WITH FUNCTION {schema}.own_text(public.own_{schema}) AS IMPLICIT; "
+        );
+    for (operator, name) in [
+        ("=", "planted_eq"),
+        ("<>", "planted_eq"),
+        ("||", "planted_cat"),
+    ] {
+        sql += &format!(
+            "CREATE OPERATOR {schema}.{operator} \
+             (LEFTARG = varchar, RIGHTARG = varchar, FUNCTION = {schema}.{name}); "
+        );
+    }
+    sql
+}
+
+#[test]
+#[ignore = "needs Docker and the built image"]
+fn nothing_the_admin_planted_runs_as_the_superuser() {
+    let c = with_database();
+    admin(
+        &c,
+        &format!(
+            "CREATE TABLE public.ran (who name); GRANT INSERT ON public.ran TO PUBLIC; \
+             CREATE SCHEMA mine; {} {}",
+            planted("public"),
+            planted("mine")
+        ),
+    );
+    // Temporary ones last as long as their session: each session plants them
+    // again, and has every planted schema on its own path.
+    let session = |sql: &str| {
+        format!(
+            "{} SET search_path = mine, public, pg_temp, pg_catalog; {sql}",
+            planted("pg_temp").replace("CREATE TYPE public.own_pg_temp AS (i int); ", "")
+        )
+    };
+    superuser(
+        &c,
+        "\\c appdb\n CREATE TYPE public.own_pg_temp AS (i int); \
+         ALTER TYPE public.own_pg_temp OWNER TO admin",
+    );
+    let ran = "SELECT DISTINCT who FROM public.ran";
+
+    admin(
+        &c,
+        &session("CREATE EXTENSION vector; CREATE EXTENSION postgis"),
+    );
+    assert_eq!(admin(&c, ran), "");
+
+    // pgvector has no newer version, so give it one, whose script uses what was
+    // planted by name.
+    let version = admin(
+        &c,
+        "SELECT extversion FROM pg_extension WHERE extname = 'vector'",
+    );
+    add_update_script(
+        &c,
+        &version,
+        "SELECT 'a'::varchar = 'b'::varchar, 'a'::varchar <> 'b'::varchar, \
+         'a'::varchar || 'b'::varchar, quote_ident('a'::varchar), \
+         current_setting('search_path'::varchar);",
+    );
+    admin(
+        &c,
+        &session(
+            "ALTER EXTENSION vector UPDATE TO 'test'; \
+             ALTER EXTENSION postgis UPDATE TO 'ANY'; ALTER EXTENSION postgis UPDATE",
+        ),
+    );
+    assert_eq!(admin(&c, ran), "");
+
+    // The planted objects do run, and say as whom, where they are found.
+    for schema in ["public", "mine", "pg_temp"] {
+        let calls = format!(
+            "SELECT 'a'::varchar OPERATOR({schema}.=) 'b'::varchar; \
+             SELECT {schema}.quote_ident('a'::varchar); \
+             SELECT (ROW(1)::public.own_{schema})::text"
+        );
+        admin(&c, &session(&calls));
+    }
+    assert_eq!(admin(&c, ran), "admin");
+}
+
+/// Makes `vector` updatable to the version `test`, whose script is `sql`.
+fn add_update_script(c: &Container, from: &str, sql: &str) {
+    let path = format!(
+        "/usr/share/postgresql/{}/extension/vector--{from}--test.sql",
+        major()
+    );
+    let out = docker_stdin(
+        &["exec", "-i", "-u", "root", &c.name, "tee", &path],
+        Some(sql),
+    );
+    assert!(out.ok, "{}", out.stderr);
+}
+
+/// As the README's "Extensions" says: the dump leaves out the extensions' schema
+/// and the agent's own extension.
+#[test]
+#[ignore = "needs Docker and the built image"]
+fn the_admin_restores_a_dump_with_extensions() {
+    let c = with_database();
+    admin(
+        &c,
+        "CREATE EXTENSION vector; CREATE EXTENSION postgis; \
+         CREATE TABLE places (embedding vector(3), place geometry(Point, 4326)); \
+         CREATE INDEX ON places USING hnsw (embedding vector_l2_ops); \
+         INSERT INTO places VALUES ('[1,2,3]', ST_SetSRID(ST_Point(3, 4), 4326))",
+    );
+    let password = format!("PGPASSWORD={PASSWORD_A}");
+    let pg_dump = format!("/usr/lib/postgresql/{}/bin/pg_dump", major());
+    let dump = docker(&[
+        "exec",
+        "-e",
+        &password,
+        &c.name,
+        &pg_dump,
+        "-h",
+        "127.0.0.1",
+        "-U",
+        "admin",
+        "--exclude-schema=extensions",
+        "--exclude-extension=pg_stat_statements",
+        "appdb",
+    ]);
+    assert!(dump.ok, "{}", dump.stderr);
+
+    // `template0` lacks the extensions' schema, `template1` has it.
+    for template in ["template0", "template1"] {
+        let database = format!("from_{template}");
+        admin(
+            &c,
+            &format!("CREATE DATABASE {database} TEMPLATE {template}"),
+        );
+        let out = c.sql_as("admin", PASSWORD_A, &database, &dump.stdout);
+        assert!(out.ok, "{template}: {}", out.stderr);
+        let out = c.sql_as(
+            "admin",
+            PASSWORD_A,
+            &database,
+            "SELECT embedding, ST_AsText(place) FROM places; \
+             SELECT nspowner::regrole FROM pg_namespace WHERE nspname = 'extensions'",
+        );
+        assert!(out.ok, "{template}: {}", out.stderr);
+        assert_eq!(
+            out.stdout.trim(),
+            "[1,2,3]|POINT(3 4)\npostgres",
+            "{template}"
+        );
+    }
+}
+
 #[test]
 #[ignore = "needs Docker and the built image"]
 fn the_admin_gains_no_superuser_through_the_extensions_or_the_library() {
     let c = with_database();
+    let memberships = "SELECT roleid::regrole, admin_option, inherit_option, set_option \
+                       FROM pg_auth_members WHERE member = 'admin'::regrole ORDER BY 1::text";
+    let superusers = "SELECT rolname FROM pg_roles WHERE rolsuper";
+    let held = admin(&c, memberships);
+    admin(
+        &c,
+        "CREATE EXTENSION vector; CREATE EXTENSION postgis; \
+         ALTER EXTENSION vector UPDATE; ALTER EXTENSION postgis UPDATE; \
+         DROP EXTENSION vector; DROP EXTENSION postgis",
+    );
+    assert_eq!(admin(&c, memberships), held);
+    assert_eq!(superuser(&c, superusers), "postgres");
     admin(
         &c,
         "CREATE EXTENSION vector; CREATE EXTENSION postgis; CREATE ROLE app",
@@ -653,12 +844,7 @@ fn the_admin_gains_no_superuser_through_the_extensions_or_the_library() {
     // The admin's own password stays the admin's to change.
     admin(&c, "ALTER ROLE admin PASSWORD 'another one'");
 
-    assert_eq!(
-        c.superuser_sql("SELECT rolname FROM pg_roles WHERE rolsuper")
-            .stdout
-            .trim(),
-        "postgres"
-    );
+    assert_eq!(superuser(&c, superusers), "postgres");
 }
 
 #[test]
