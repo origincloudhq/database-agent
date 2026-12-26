@@ -294,7 +294,11 @@ superuser:
   temporary tables or types (`DISCARD TEMP` drops them);
 - an extension whose control file fixes a schema of its own cannot be created. That is
   why `postgis_topology` (schema `topology`, which the admin could have made before) is
-  not on the list.
+  not on the list;
+- `DROP EXTENSION ... CASCADE` is refused for the admin: it would drop, as the
+  superuser, what depends on the extension, whoever owns it. Drop the dependents first;
+- `pg_stat_statements`, which the agent manages itself, is the superuser's in every
+  database, the admin's own included: the admin can neither drop nor change it.
 
 **Databases of version 0.2.0 and before** have extensions in `public`. The agent moves
 `pg_stat_statements` in `postgres` and `template1` at its start. Elsewhere, move an

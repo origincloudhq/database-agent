@@ -310,6 +310,18 @@ bool origin_handle_extension_stmt(Node *stmt, const utility_hook_args *args,
     }
   }
 
+  /*
+   * CASCADE would drop, as the superuser, what depends on the extension,
+   * whoever owns it. Without it the statement drops only the extension.
+   */
+  if (elevate && IsA(stmt, DropStmt) &&
+      ((DropStmt *)stmt)->behavior == DROP_CASCADE)
+    ereport(ERROR,
+            (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+             errmsg("DROP EXTENSION ... CASCADE is not allowed for \"%s\"",
+                    (char *)linitial(names)),
+             errhint("Drop what depends on it first.")));
+
   if (elevate)
     RUN_ELEVATED(NULL, run_prev_utility_hook(&run));
   else

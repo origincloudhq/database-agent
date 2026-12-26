@@ -354,8 +354,53 @@ fn the_admin_acts_on_extensions_only_in_its_own_databases() {
         "DROP EXTENSION vector",
         "must be owner",
     );
-    // In its own database they are the admin's to drop, this one as well.
-    admin(&c, "DROP EXTENSION pg_stat_statements");
+    // The agent's own extension stays the superuser's, in a database the admin
+    // owns too: it can neither drop nor change it.
+    for (sql, why) in [
+        ("DROP EXTENSION pg_stat_statements", "must be owner"),
+        ("DROP EXTENSION pg_stat_statements CASCADE", "must be owner"),
+        ("ALTER EXTENSION pg_stat_statements UPDATE", "must be owner"),
+    ] {
+        refused(&c, "admin", PASSWORD_A, sql, why);
+    }
+    assert_eq!(
+        admin(
+            &c,
+            "SELECT count(*) FROM pg_extension WHERE extname = 'pg_stat_statements'"
+        ),
+        "1"
+    );
+}
+
+/// `CASCADE` would drop, as the superuser, what the admin could not.
+#[test]
+#[ignore = "needs Docker and the built image"]
+fn the_admin_drops_an_extension_without_cascade() {
+    let c = with_database();
+    admin(&c, "CREATE EXTENSION vector");
+    superuser(
+        &c,
+        "\\c appdb\n CREATE ROLE other; CREATE TABLE theirs (v vector(3)); ALTER TABLE theirs OWNER TO other",
+    );
+    refused(
+        &c,
+        "admin",
+        PASSWORD_A,
+        "DROP EXTENSION vector CASCADE",
+        "CASCADE is not allowed",
+    );
+    refused(
+        &c,
+        "admin",
+        PASSWORD_A,
+        "DROP EXTENSION vector",
+        "cannot drop extension vector because other objects depend on it",
+    );
+    assert_eq!(
+        superuser(&c, "\\c appdb\n SELECT count(*) FROM theirs"),
+        "0",
+        "the table of another role is still there"
+    );
 }
 
 /// A cluster of an earlier version, which made the statistics in `public`.

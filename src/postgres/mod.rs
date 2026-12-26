@@ -74,6 +74,14 @@ fn allowlisted_extensions() -> impl Iterator<Item = &'static str> {
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
 }
 
+/// The extensions the admin may create, update and drop: the allowlist, less
+/// those the agent manages itself, which no statement of the admin touches.
+fn privileged_extensions() -> Vec<&'static str> {
+    allowlisted_extensions()
+        .filter(|e| !PRELOADED_EXTENSIONS.contains(e))
+        .collect()
+}
+
 /// The message of the line the engine refused with, without its time and process id.
 fn refusal(stderr: &str) -> String {
     let lines = || stderr.lines().filter(|l| !l.trim().is_empty());
@@ -309,7 +317,7 @@ impl PostgresEngine {
              log_line_prefix = '%m [%p] %q%u@%d '\n\
              {includes}\n",
             socket = params::quote(&self.settings.run_dir.to_string_lossy()),
-            extensions = params::quote(&allowlisted_extensions().collect::<Vec<_>>().join(",")),
+            extensions = params::quote(&privileged_extensions().join(",")),
         )
     }
 
