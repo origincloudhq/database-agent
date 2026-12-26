@@ -1,0 +1,318 @@
+/*
+ * The extension statements of the engine images, in place of supautils' own
+ * handling of them. Two rules:
+ *
+ * 1. A member of the privileged role runs them as the superuser for the listed
+ *    extensions, and only in a database it owns. Anywhere else they are
+ *    PostgreSQL's to decide, as for any other role.
+ *
+ * 2. No script of an extension runs, for anyone but a superuser, with a place on
+ *    its search_path where the caller could have put an object. PostgreSQL runs
+ *    a script with the extension's schema, those of the extensions it requires,
+ *    and pg_temp on the path. So every extension goes into one schema that is
+ *    the superuser's and that no one else can create in, whatever the statement
+ *    says, and the session must have no temporary objects. This holds for every
+ *    role: PostgreSQL itself runs a trusted extension's script as the
+ *    superuser.
+ */
+#include "origin_extensions.h"
+
+#include <access/htup_details.h>
+#include <access/xact.h>
+#include <catalog/namespace.h>
+#include <catalog/pg_database.h>
+#include <catalog/pg_extension.h>
+#include <catalog/pg_namespace.h>
+#include <catalog/pg_type.h>
+#include <commands/defrem.h>
+#include <commands/extension.h>
+#include <executor/spi.h>
+#include <nodes/makefuncs.h>
+#include <utils/builtins.h>
+#include <utils/guc.h>
+#include <utils/snapmgr.h>
+#include <utils/syscache.h>
+
+#include "utils.h"
+
+/* The schema the extensions are installed in. */
+#define ORIGIN_SCHEMA "extensions"
+
+/*
+ * Runs a query of this file, with nothing of the caller's on the search_path.
+ * Returns the first column of its rows, in the current memory context.
+ */
+static List *query(const char *sql, const char *arg) {
+  MemoryContext caller = CurrentMemoryContext;
+  Oid           types[1] = {TEXTOID};
+  Datum         values[1];
+  List         *result = NIL;
+  int           nestlevel = NewGUCNestLevel();
+
+  (void)set_config_option("search_path", "pg_catalog, pg_temp", PGC_USERSET,
+                          PGC_S_SESSION, GUC_ACTION_SAVE, true, 0, false);
+  PushActiveSnapshot(GetTransactionSnapshot());
+  if (SPI_connect() != SPI_OK_CONNECT) elog(ERROR, "SPI_connect failed");
+
+  values[0] = arg != NULL ? CStringGetTextDatum(arg) : (Datum)0;
+  if (SPI_execute_with_args(sql, arg != NULL ? 1 : 0, types, values, NULL,
+                            false, 0) < 0)
+    elog(ERROR, "SPI_execute failed: %s", sql);
+
+  for (uint64 i = 0; SPI_tuptable != NULL && i < SPI_processed; i++) {
+    char *value =
+        SPI_getvalue(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 1);
+    MemoryContext spi = MemoryContextSwitchTo(caller);
+
+    result = lappend(result, pstrdup(value));
+    MemoryContextSwitchTo(spi);
+  }
+
+  SPI_finish();
+  PopActiveSnapshot();
+  AtEOXact_GUC(true, nestlevel);
+  return result;
+}
+
+/* Makes the schema, in a database that does not have it yet. */
+static void ensure_schema(void) {
+  if (OidIsValid(get_namespace_oid(ORIGIN_SCHEMA, true))) return;
+
+  RUN_ELEVATED(NULL,
+               query("CREATE SCHEMA " ORIGIN_SCHEMA, NULL);
+               query("GRANT USAGE ON SCHEMA " ORIGIN_SCHEMA " TO PUBLIC", NULL));
+  CommandCounterIncrement();
+}
+
+/* Refuses a schema that anyone but a superuser owns or can create in. */
+static void require_superusers_schema(Oid schema) {
+  HeapTuple tuple = SearchSysCache1(NAMESPACEOID, ObjectIdGetDatum(schema));
+  Datum     datum;
+  bool      isnull;
+  bool      safe;
+
+  if (!HeapTupleIsValid(tuple)) elog(ERROR, "schema %u does not exist", schema);
+  safe = superuser_arg(((Form_pg_namespace)GETSTRUCT(tuple))->nspowner);
+
+  datum = SysCacheGetAttr(NAMESPACEOID, tuple, Anum_pg_namespace_nspacl,
+                          &isnull);
+  if (!isnull) {
+/* PostgreSQL's array macros mix signedness, which the build makes an error. */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wsign-compare"
+    Acl     *acl = DatumGetAclP(datum);
+    AclItem *items = ACL_DAT(acl);
+#pragma GCC diagnostic pop
+
+    for (int i = 0; i < ACL_NUM(acl); i++) {
+      if ((ACLITEM_GET_PRIVS(items[i]) & ACL_CREATE) == 0) continue;
+      if (items[i].ai_grantee == ACL_ID_PUBLIC ||
+          !superuser_arg(items[i].ai_grantee))
+        safe = false;
+    }
+  }
+  ReleaseSysCache(tuple);
+
+  if (!safe)
+    ereport(ERROR,
+            (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+             errmsg("schema \"%s\" is not the superuser's alone",
+                    get_namespace_name(schema)),
+             errdetail("Extensions are installed and updated only in schemas "
+                       "no one else can create objects in."),
+             errhint("Rename or drop the schema, the extension's one is made "
+                     "again.")));
+}
+
+/* pg_temp is on a script's path: relations and types there are found by it. */
+static void require_no_temporary_objects(void) {
+  Oid temp;
+  Oid toast;
+
+  GetTempNamespaceState(&temp, &toast);
+  if (!OidIsValid(temp)) return;
+
+  if (query("SELECT 1 FROM pg_class WHERE relnamespace = pg_my_temp_schema() "
+            "UNION ALL "
+            "SELECT 1 FROM pg_type WHERE typnamespace = pg_my_temp_schema() "
+            "LIMIT 1",
+            NULL) != NIL)
+    ereport(ERROR,
+            (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+             errmsg("the session has temporary objects"),
+             errdetail("An extension's script could find them."),
+             errhint("Run DISCARD TEMP, or use a new session.")));
+}
+
+/* The schemas of the installed extensions any version of `name` requires. */
+static void require_safe_dependencies(const char *name) {
+  List *schemas = query(
+      "SELECT e.extnamespace FROM pg_extension e WHERE e.extname IN "
+      "(SELECT unnest(v.requires) FROM pg_available_extension_versions v "
+      "WHERE v.name = $1)",
+      name);
+  ListCell *lc;
+
+  foreach (lc, schemas)
+    require_superusers_schema(atooid((char *)lfirst(lc)));
+}
+
+/*
+ * The schema an extension's control file fixes, or NULL. Only pg_catalog is
+ * allowed: any other one could be there already, made by the caller.
+ */
+static const char *fixed_schema(const char *name) {
+  List *schemas = query(
+      "SELECT DISTINCT v.schema FROM pg_available_extension_versions v "
+      "WHERE v.name = $1 AND v.schema IS NOT NULL",
+      name);
+  ListCell *lc;
+
+  foreach (lc, schemas) {
+    if (strcmp((char *)lfirst(lc), "pg_catalog") != 0)
+      ereport(ERROR,
+              (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+               errmsg("only a superuser can create extension \"%s\"", name),
+               errdetail("It installs into a schema of its own.")));
+  }
+  return schemas != NIL ? "pg_catalog" : NULL;
+}
+
+static void refuse_schema(const char *name, const char *schema) {
+  ereport(ERROR, (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+                  errmsg("extension \"%s\" is installed in schema \"%s\"", name,
+                         schema),
+                  errhint("Leave the SCHEMA clause out.")));
+}
+
+/*
+ * Pins the schema of CREATE EXTENSION, and returns the statement to run: a copy,
+ * where the schema had to be added.
+ */
+static PlannedStmt *prepare_create(PlannedStmt *pstmt) {
+  CreateExtensionStmt *stmt = (CreateExtensionStmt *)pstmt->utilityStmt;
+  const char          *fixed;
+  const char          *schema;
+  bool                 given = false;
+  ListCell            *lc;
+
+  fixed = fixed_schema(stmt->extname);
+  schema = fixed != NULL ? fixed : ORIGIN_SCHEMA;
+
+  foreach (lc, stmt->options) {
+    DefElem *option = lfirst_node(DefElem, lc);
+
+    if (strcmp(option->defname, "schema") != 0) continue;
+    if (strcmp(defGetString(option), schema) != 0)
+      refuse_schema(stmt->extname, schema);
+    given = true;
+  }
+
+  if (fixed == NULL) ensure_schema();
+  require_superusers_schema(get_namespace_oid(schema, false));
+  require_safe_dependencies(stmt->extname);
+  require_no_temporary_objects();
+
+  if (given || fixed != NULL) return pstmt;
+
+  /* The tree may be a cached one: it is not written to. */
+  pstmt = copyObject(pstmt);
+  stmt = (CreateExtensionStmt *)pstmt->utilityStmt;
+  stmt->options = lappend(
+      stmt->options,
+      makeDefElem("schema", (Node *)makeString(pstrdup(ORIGIN_SCHEMA)), -1));
+  return pstmt;
+}
+
+/* The names of the extensions a statement is about; NIL for any other one. */
+static List *extension_names(Node *stmt) {
+  switch (nodeTag(stmt)) {
+  case T_CreateExtensionStmt:
+    return list_make1(((CreateExtensionStmt *)stmt)->extname);
+  case T_AlterExtensionStmt:
+    return list_make1(((AlterExtensionStmt *)stmt)->extname);
+  case T_AlterObjectSchemaStmt: {
+    AlterObjectSchemaStmt *move = (AlterObjectSchemaStmt *)stmt;
+
+    if (move->objectType != OBJECT_EXTENSION) return NIL;
+    return list_make1(strVal(move->object));
+  }
+  case T_DropStmt: {
+    DropStmt *drop = (DropStmt *)stmt;
+    List     *names = NIL;
+    ListCell *lc;
+
+    if (drop->removeType != OBJECT_EXTENSION) return NIL;
+    foreach (lc, drop->objects)
+      names = lappend(names, strVal(lfirst(lc)));
+    return names;
+  }
+  case T_CommentStmt: {
+    CommentStmt *comment = (CommentStmt *)stmt;
+
+    if (comment->objtype != OBJECT_EXTENSION) return NIL;
+    return list_make1(strVal(comment->object));
+  }
+  default: return NIL;
+  }
+}
+
+bool origin_handle_extension_stmt(Node *stmt, const utility_hook_args *args,
+                                  const char *privileged_role,
+                                  const char *privileged_extensions) {
+  utility_hook_args run = *args;
+  List             *names;
+  ListCell         *lc;
+  bool              elevate;
+
+  if (!IsTransactionState()) return false;
+  names = extension_names(stmt);
+  if (names == NIL || superuser()) return false;
+
+  elevate = is_current_role_privileged(privileged_role) &&
+            object_ownercheck(DatabaseRelationId, MyDatabaseId, GetUserId()) &&
+            privileged_extensions != NULL;
+  foreach (lc, names)
+    elevate = elevate && is_string_in_comma_delimited_string(
+                             (char *)lfirst(lc), privileged_extensions);
+
+  if (IsA(stmt, CreateExtensionStmt)) {
+    CreateExtensionStmt *create = (CreateExtensionStmt *)stmt;
+
+    /* Runs nothing: PostgreSQL says that it exists. */
+    if (create->if_not_exists &&
+        OidIsValid(get_extension_oid(create->extname, true)))
+      return false;
+    run.pstmt = prepare_create(args->pstmt);
+  } else if (IsA(stmt, AlterExtensionStmt) ||
+             IsA(stmt, AlterObjectSchemaStmt)) {
+    const char *name = (char *)linitial(names);
+    Oid         extension = get_extension_oid(name, true);
+
+    /* PostgreSQL refuses these itself. */
+    if (!OidIsValid(extension) ||
+        (!elevate && !object_ownercheck(ExtensionRelationId, extension,
+                                        GetUserId())))
+      return false;
+
+    if (IsA(stmt, AlterObjectSchemaStmt)) {
+      if (strcmp(((AlterObjectSchemaStmt *)stmt)->newschema, ORIGIN_SCHEMA) != 0)
+        refuse_schema(name, ORIGIN_SCHEMA);
+      ensure_schema();
+      require_superusers_schema(get_namespace_oid(ORIGIN_SCHEMA, false));
+    } else {
+      List *schema = query(
+          "SELECT extnamespace FROM pg_extension WHERE extname = $1", name);
+
+      require_superusers_schema(atooid((char *)linitial(schema)));
+      require_safe_dependencies(name);
+      require_no_temporary_objects();
+    }
+  }
+
+  if (elevate)
+    RUN_ELEVATED(NULL, run_prev_utility_hook(&run));
+  else
+    run_prev_utility_hook(&run);
+  return true;
+}

@@ -45,7 +45,7 @@ commands drive it.
   version: a wrong image fails to start instead of serving an empty database.
 - **Keeps the superuser for itself.** The customer's *admin* user can create roles and
   databases and read statistics (`CREATEROLE CREATEDB`, member of `pg_monitor`). It is
-  no superuser. The `postgres` superuser is reachable only over the container's local
+  no superuser; it can create [the images' extensions](#extensions). The `postgres` superuser is reachable only over the container's local
   socket (`/run/postgresql`), by the agent's OS user; `pg_hba.conf` rejects it over the
   network.
 - **Takes the admin password only as a hash.** A SCRAM-SHA-256 verifier
@@ -70,7 +70,8 @@ commands drive it.
   `20-parameters.conf` at a start is removed from it. What the agent sets itself
   (`listen_addresses`, `shared_preload_libraries`, the log destination and the like) is
   not on the list. `superuser_reserved_connections` is not either: the agent's own
-  sessions use those slots when the customer's have taken all others.
+  sessions use those slots when the customer's have taken all others. The settings of
+  supautils (`supautils.*`) are the agent's too.
   Parameters are checked when they change. After a move to a smaller instance, one
   accepted before, such as a large `shared_buffers`, can keep the engine from starting
   until it is changed.
@@ -228,21 +229,80 @@ selects the engine. Paths, the user and the grace period have defaults
 - Debian 13, PostgreSQL from PostgreSQL's own repository, the agent, and WAL-G.
 - **An extension allowlist** (`images/extensions.allowlist`): PostgreSQL's contrib
   modules that need no superuser, `pg_stat_statements`, pgvector and PostGIS. The build
-  removes the files of every other extension; the image tests fail if the engine lists
-  one that is not on the list.
-- **Three layers**: Debian's, the packages', the agent's with WAL-G. The container OS
+  removes the files of every other extension; the image tests fail unless the engine
+  lists exactly the names on the list. See [Extensions](#extensions).
+- **[supautils](https://github.com/supabase/supautils) 4.0.1** (Apache-2.0), built from
+  its source at a pinned checksum, [changed](images/supautils) and
+  installed as the package `postgresql-<major>-supautils`, which the SBOM lists.
+- **Three layers**: Debian's, the packages' with supautils, the agent's with WAL-G. The container OS
   needs container-supervisor 0.2.1 or later for more.
 - **Reproducible.** Every input is pinned (`images/versions.env`): the base image by
   digest, the Debian packages by a snapshot of the archive, every package from
   PostgreSQL's repository by its version (`images/pgdg-<major>.lock`; the build fails on
   any other) and taken from its archive, which keeps old versions, WAL-G and the signing
-  key by checksum, the agent by `Cargo.lock` and the
+  key by checksum, supautils' source by checksum, the agent by `Cargo.lock` and the
   compiler of `rust-toolchain.toml`. Timestamps are those of the commit. CI builds each
   image twice and fails unless the digests are the same.
 - **An SBOM and provenance** are attached to every published image.
 - **Published by digest.** Tagging `v<version>` runs the *Publish the images* workflow.
   The digests are in the run's summary and in the release's notes; the service
   references the images by them, never by tag.
+
+## Extensions
+
+The *admin* creates the extensions of `images/extensions.allowlist` in a database it
+owns, with PostgreSQL's own statements:
+
+```sql
+CREATE EXTENSION vector;
+CREATE EXTENSION postgis;
+ALTER EXTENSION postgis UPDATE;
+DROP EXTENSION vector;
+```
+
+`vector` and `postgis` need a superuser, which the admin is not.
+[supautils](https://github.com/supabase/supautils), loaded by the agent with
+`shared_preload_libraries`, is what runs these statements as the superuser. The images
+replace its own handling of them with `images/supautils/origin_extensions.c`, which has
+these rules.
+
+**Who.** The admin, the one member of the role `origin_extensions`, which the agent
+makes; only in a database it owns, and only for the extensions on the list. Anywhere
+else, `postgres` and `template1` among them, PostgreSQL decides as for any other role:
+it lets a role that may create in the database create the *trusted* extensions, and
+refuses the rest. The extensions and their objects belong to the superuser `postgres`.
+The admin uses them, and cannot alter them.
+
+**Where.** Every extension is installed in the schema `extensions` (`plpgsql` in
+`pg_catalog`), and `search_path` is `"$user", public, extensions`, so their objects are
+found without the schema's name. A database or role with a `search_path` of its own has
+to keep `extensions` on it.
+
+**Why there.** PostgreSQL runs an extension's install and update scripts with the
+extension's schema, those of the extensions it requires, and the session's temporary
+schema on the `search_path`. For an object someone else put there, a script running as
+the superuser would be a way to run their code. So, for every role that is not a
+superuser, and for trusted extensions too, whose scripts PostgreSQL itself runs as the
+superuser:
+
+- the schema is the superuser's, and no one else can create in it. A `SCHEMA` clause
+  naming another one is refused, and so is moving an extension anywhere else;
+- a database that lacks the schema gets it with the first extension. If one of that name
+  is there already and is not the superuser's alone, such as one the admin made, the
+  statement is refused;
+- `CREATE EXTENSION` and `ALTER EXTENSION ... UPDATE` are refused while the session has
+  temporary tables or types (`DISCARD TEMP` drops them);
+- an extension whose control file fixes a schema of its own cannot be created. That is
+  why `postgis_topology` (schema `topology`, which the admin could have made before) is
+  not on the list.
+
+**Databases of version 0.2.0 and before** have extensions in `public`. The agent moves
+`pg_stat_statements` in `postgres` and `template1` at its start. Elsewhere, move an
+extension before updating it: `ALTER EXTENSION <name> SET SCHEMA extensions`. What
+names its objects with `public.` has to follow.
+
+Upstream, the library also lets its privileged role alter other roles and create event
+triggers, publications and foreign data wrappers. The images patch this out.
 
 ## Building and verifying
 
@@ -267,10 +327,11 @@ middle of `initdb` and of the start), a stop with an open idle connection (well 
 30 seconds, with no recovery at the next start), parameters (reload, restart, refusal),
 the admin's rights, and that no log line holds the password hash.
 `ORIGIN_DB_AGENT_PAUSE_AT=<step>` is their hook: the agent waits at that step until it is
-killed. No image sets it. To try the agent without an image of ours, set
-`ORIGIN_DB_TEST_IMAGE=postgres:18`, `ORIGIN_DB_TEST_MAJOR=18` and
-`ORIGIN_DB_TEST_AGENT_BIN` to the musl binary; `ORIGIN_DB_TEST_VOLUME_DIR` puts the
-volumes in a directory of the host (a tmpfs one is fast).
+killed. No image sets it. To try a changed agent without building the image again,
+set `ORIGIN_DB_TEST_AGENT_BIN` to the musl binary and `ORIGIN_DB_TEST_MAJOR` to the
+image's major: the binary is mounted into the container (an official `postgres` image
+does not do, it lacks supautils). `ORIGIN_DB_TEST_VOLUME_DIR` puts the volumes in a
+directory of the host (a tmpfs one is fast).
 
 **To verify a published image:** build the same commit with `release/build-image.sh <major> oci out.tar`
 and compare the image digest in `out.tar`'s `index.json` with the digest of the manifest
