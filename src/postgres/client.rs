@@ -105,6 +105,7 @@ impl Client {
                 "-c lock_timeout=0",
                 "-c transaction_timeout=0",
                 "-c idle_in_transaction_session_timeout=0",
+                "-c idle_session_timeout=0",
                 "-c search_path=public",
                 "-c standard_conforming_strings=on",
                 "-c application_name=origin-database-agent",

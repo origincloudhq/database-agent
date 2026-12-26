@@ -65,16 +65,12 @@ commands drive it.
   start would refuse only later: no connection left beside the reserved ones, or more
   shared memory than 80% of the instance's. Refused parameters in the configuration file
   are logged at the start, and the engine starts with the last accepted ones.
-  Parameters the agent decides (`listen_addresses`, `shared_preload_libraries`,
-  `dynamic_shared_memory_type`, the log destination, the settings of replication,
-  archiving and TLS to come, among them `wal_level`) cannot be set, nor can those that
-  load code or run commands (`session_preload_libraries`, `dynamic_library_path`,
-  `ssl_passphrase_command` and the like), PostgreSQL's developer options (among them
-  `pre_auth_delay`), nor those that ask the machine for what it may
-  not have (`huge_pages`, `io_method`). Nor can what keeps a crash recoverable (`fsync`,
-  `full_page_writes`, `data_sync_retry`), or `superuser_reserved_connections`: the
-  agent's own sessions use those slots when the customer's have taken all others. The
-  list is in `src/postgres/params.rs`.
+  A customer sets only the parameters on the allowlist of the engine's major version
+  (below). Every other name is refused with its name in the message, and one found in
+  `20-parameters.conf` at a start is removed from it. What the agent sets itself
+  (`listen_addresses`, `shared_preload_libraries`, the log destination and the like) is
+  not on the list. `superuser_reserved_connections` is not either: the agent's own
+  sessions use those slots when the customer's have taken all others.
   Parameters are checked when they change. After a move to a smaller instance, one
   accepted before, such as a large `shared_buffers`, can keep the engine from starting
   until it is changed.
@@ -92,6 +88,42 @@ commands drive it.
 - `/dev/shm` is 64 MiB: the agent sets `dynamic_shared_memory_type = mmap`. The tests
   run with a 64 MiB `/dev/shm`.
 - The supervisor's stop signal is `SIGTERM` and its grace period 30 seconds: see above.
+
+## The parameter allowlist
+
+`images/parameters-18.json` and `images/parameters-19.json` name the parameters a
+customer can set, each with its `context` as `pg_settings` gives it: `postmaster` takes
+effect after a restart, the others through a reload. The agent is built with these files,
+and each image carries its own at `/usr/share/origin-database-agent/parameters-<major>.json`,
+so that the service's list can be checked against it.
+
+The lists hold common tuning parameters: memory, connections, timeouts, autovacuum,
+checkpoints and WAL size, the planner, parallelism, and logging and statistics. They hold
+no setting that logs statements for being run or slow (`log_statement`,
+`log_min_duration_statement`, sampling, `debug_print_*`), none that logs bound values
+(`log_parameter_max_length*`), not `log_min_error_statement`, and not `log_min_messages`,
+which from `debug2` on logs the text of every statement parsed. `log_lock_waits`,
+`log_lock_failures` and `log_temp_files` are on them: their messages carry the statement's
+text as the client sent it, without bound values, as the server's error messages do by
+default. That text includes every literal written into the statement, a plain-text
+password of `ALTER ROLE ... PASSWORD` among them.
+
+`max_prepared_transactions` is on the lists with the memory settings. An abandoned
+prepared transaction holds its locks and holds back vacuum. While one is open, the value
+must stay at least the number of open ones, or the engine does not start until it is set
+again.
+
+Version 0.1.0 accepted more names than the lists hold, such as `search_path`, `TimeZone`,
+`synchronous_commit` and `log_min_messages`. The first start of a later version removes them from
+`20-parameters.conf`, and says so in the log.
+
+To add a parameter:
+
+1. Read what PostgreSQL's documentation says it can break: whether it can keep the engine
+   from starting, lock out the agent or the customer, lose data, run code, or log values.
+2. Add it, with its context, to the file of each major that has it: one change in this
+   repository. The image tests check the names and contexts against the engine.
+3. After the release with it, add it to the service's list.
 
 ## The database service
 
@@ -113,7 +145,7 @@ What the agent does with it:
 
 - The desired `parameters` are the customer's whole set; the file's `parameters` are not
   read. A changed one is applied, or named in `pending_restart` until the engine restarts.
-  If the set is refused (a parameter the agent decides, a value the engine does not take),
+  If the set is refused (a name that is not on the allowlist, a value the engine does not take),
   the engine keeps the last accepted one and is reported `degraded`. An error names the
   parameter, never its value.
 - The **first start of a new data directory waits** for a desired state for this image's
@@ -181,8 +213,9 @@ Every field is optional:
 
 `instance` overrides what the agent detects (the cgroup's memory limit, the CPUs it may
 use). `backup.location` is an `s3://` URL or the absolute path of a directory;
-`environment` holds WAL-G's other settings. `parameters` is the customer's *whole* set. `apply-parameters` changes them until
-the next `run`, which takes the file's again.
+`environment` holds WAL-G's other settings. `parameters` is the customer's *whole* set, of names on
+the allowlist. `apply-parameters` changes them until the next `run`, which takes the
+file's again.
 
 The image sets `ORIGIN_DB_ENGINE=postgresql` and `ORIGIN_DB_ENGINE_MAJOR`: the image
 selects the engine. Paths, the user and the grace period have defaults

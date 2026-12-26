@@ -23,10 +23,19 @@ FROM ${BASE_IMAGE} AS pgdg-key
 ARG PGDG_KEY_SHA256
 ADD --checksum=sha256:${PGDG_KEY_SHA256} https://www.postgresql.org/media/keys/ACCC4CF8.asc /pgdg.asc
 
+# The parameters a customer can set on this engine, to check other lists against.
+# The agent holds the same file, built in. Installed here, not with COPY --chmod,
+# which would give the directories above it the file's mode.
+FROM ${BASE_IMAGE} AS parameters
+ARG PG_MAJOR
+RUN --mount=type=bind,source=images,target=/images \
+    install -D -m 0644 "/images/parameters-${PG_MAJOR}.json" "/out/usr/share/origin-database-agent/parameters-${PG_MAJOR}.json"
+
 # What the agent adds, as one layer. dist/ holds the agent that
 # release/build.sh built.
 FROM scratch AS overlay
 COPY --from=walg /out/ /
+COPY --from=parameters /out/ /
 COPY --chmod=0755 dist/origin-database-agent /usr/local/bin/origin-database-agent
 
 FROM ${BASE_IMAGE}

@@ -106,19 +106,19 @@ fn parameters_are_reloaded_or_wait_for_a_restart_and_say_which() {
 
     let out = c.agent(
         &["apply-parameters", "-"],
-        Some(r#"{"max_connections":150,"work_mem":"8MB","log_min_messages":"warning"}"#),
+        Some(r#"{"max_connections":150,"work_mem":"8MB","log_checkpoints":false}"#),
     );
     assert!(out.ok, "{}", out.stderr);
     let outcome: Value = serde_json::from_str(&out.stdout).unwrap();
     assert_eq!(
         outcome["reloaded"],
-        serde_json::json!(["log_min_messages", "work_mem"])
+        serde_json::json!(["log_checkpoints", "work_mem"])
     );
     assert_eq!(outcome["restart_required"], serde_json::json!([]));
 
     let out = c.agent(
         &["apply-parameters", "-"],
-        Some(r#"{"max_connections":200,"work_mem":"8MB","log_min_messages":"warning"}"#),
+        Some(r#"{"max_connections":200,"work_mem":"8MB","log_checkpoints":false}"#),
     );
     assert!(out.ok, "{}", out.stderr);
     let outcome: Value = serde_json::from_str(&out.stdout).unwrap();
@@ -150,7 +150,7 @@ fn parameters_are_reloaded_or_wait_for_a_restart_and_say_which() {
     assert_eq!(c.superuser_sql("SHOW work_mem").stdout.trim(), "8MB");
     let out = c.agent(
         &["apply-parameters", "-"],
-        Some(r#"{"max_connections":200,"work_mem":"8MB","log_min_messages":"warning"}"#),
+        Some(r#"{"max_connections":200,"work_mem":"8MB","log_checkpoints":false}"#),
     );
     assert!(
         out.ok,
@@ -389,16 +389,37 @@ fn an_unplanned_stop_is_a_crash_recovery_and_the_agent_exits_non_zero() {
     assert!(c.admin_sql(PASSWORD_A, "SELECT 1").ok);
 }
 
+/// Sets `settings` for the whole server, past the agent.
+fn alter_system(c: &Container, settings: &[&str]) {
+    for setting in settings {
+        let out = c.superuser_sql(&format!("ALTER SYSTEM SET {setting}"));
+        assert!(out.ok, "{setting}: {}", out.stderr);
+    }
+}
+
 #[test]
 #[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
 fn no_log_line_and_no_statistics_view_holds_the_password_hash() {
-    // The most talkative settings the customer can ask for.
-    let params = r#"{"log_statement":"all","log_min_duration_statement":0,"log_min_messages":"debug1","pg_stat_statements.track":"all","track_activities":true,"log_transaction_sample_rate":1,"debug_print_parse":true,"debug_print_rewritten":true,"debug_print_plan":true}"#;
-    let c = Container::run(&Options {
-        config: &config_with(HASH_A, params),
-        env: &[],
-    });
-    c.wait_runs(1);
+    let c = started();
+    // The most talkative settings there are. No customer can set them: the
+    // superuser does, for the whole server, and the engine starts again with them,
+    // so that the agent's start-up statements run under them too.
+    alter_system(
+        &c,
+        &[
+            "log_statement = 'all'",
+            "log_min_duration_statement = 0",
+            "log_min_messages = 'debug1'",
+            "log_transaction_sample_rate = 1",
+            "debug_print_parse = on",
+            "debug_print_rewritten = on",
+            "debug_print_plan = on",
+            "pg_stat_statements.track = 'all'",
+        ],
+    );
+    c.stop();
+    c.start();
+    c.wait_runs(2);
 
     // A second hash, set while the engine runs, and a refused one.
     let out = c.agent(&["set-admin-hash"], Some(HASH_B));
@@ -460,13 +481,13 @@ fn no_log_line_and_no_statistics_view_holds_the_password_hash() {
 #[test]
 #[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
 fn the_customers_settings_do_not_stop_the_agents_own_work() {
-    // Set from the first start on, when the agent creates the extensions and the admin.
-    let params = r#"{"default_transaction_read_only":true,"search_path":"nope"}"#;
-    let c = Container::run(&Options {
-        config: &config_with(HASH_A, params),
-        env: &[],
-    });
-    c.wait_runs(1);
+    // None of them is the customer's to set: the superuser does. They are in
+    // force at the next start, when the agent creates the extensions and the admin.
+    let c = started();
+    alter_system(
+        &c,
+        &["default_transaction_read_only = on", "search_path = 'nope'"],
+    );
     c.stop();
     c.start();
     c.wait_runs(2);
@@ -616,7 +637,7 @@ fn every_developer_option_is_refused() {
         let change = format!(r#"{{"{name}":"1"}}"#);
         let out = c.agent(&["apply-parameters", "-"], Some(&change));
         assert!(
-            out.stderr.contains("cannot be changed"),
+            out.stderr.contains("not on the allowlist"),
             "{name}: {}{}",
             out.stdout,
             out.stderr
@@ -794,4 +815,116 @@ fn a_stop_is_reported() {
         "{:?}",
         stub.reports()
     );
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn a_parameter_off_the_allowlist_is_refused_by_name() {
+    // An old denylist's, an unknown one, and one that only 19 has.
+    let mut off = vec!["fsync", "no_such_parameter"];
+    if major() == 18 {
+        off.push("log_autoanalyze_min_duration");
+    }
+    let c = started();
+    for name in &off {
+        let change = format!(r#"{{"work_mem":"9MB","{name}":"1"}}"#);
+        let out = c.agent(&["apply-parameters", "-"], Some(&change));
+        assert!(!out.ok, "{name} was accepted");
+        assert!(
+            out.stderr.contains(name) && out.stderr.contains("not on the allowlist"),
+            "{}",
+            out.stderr
+        );
+    }
+
+    // At a start: from the configuration file, and from a file an earlier agent wrote.
+    let file = format!(
+        "/var/lib/postgresql/{}/data/conf.d/20-parameters.conf",
+        major()
+    );
+    let written = docker(&[
+        "exec",
+        "-u",
+        "postgres",
+        &c.name,
+        "sh",
+        "-c",
+        &format!("echo \"log_statement = 'all'\" >> {file}"),
+    ]);
+    assert!(written.ok, "{}", written.stderr);
+    for (start, name) in (2..).zip(&off) {
+        let config = config_with(HASH_A, &format!(r#"{{"{name}":"1"}}"#));
+        std::fs::write(c.config_path(), config).unwrap();
+        c.stop();
+        c.start();
+        c.wait_runs(start);
+        let log = c.logs();
+        assert!(
+            log.contains(&format!("{name:?} is not on the allowlist")),
+            "{log}"
+        );
+        // What was accepted before stays.
+        assert_eq!(c.superuser_sql("SHOW max_connections").stdout.trim(), "150");
+    }
+    assert!(
+        c.logs()
+            .contains(r#""log_statement" is not on the allowlist"#)
+    );
+    assert_eq!(c.superuser_sql("SHOW log_statement").stdout.trim(), "none");
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn an_upgrade_keeps_what_an_open_prepared_transaction_needs() {
+    // What version 0.1.0 accepted and wrote: one name on the allowlist, one not.
+    let config = config_with(
+        HASH_A,
+        r#"{"max_prepared_transactions":10,"synchronous_commit":"local"}"#,
+    );
+    let c = Container::run(&Options {
+        config: &config_with(HASH_A, r#"{"max_prepared_transactions":10}"#),
+        env: &[],
+    });
+    c.wait_runs(1);
+    let prepared = c.superuser_sql(
+        "BEGIN; CREATE TABLE held (v int); PREPARE TRANSACTION 'open-across-the-upgrade'",
+    );
+    assert!(prepared.ok, "{}", prepared.stderr);
+
+    let file = format!(
+        "/var/lib/postgresql/{}/data/conf.d/20-parameters.conf",
+        major()
+    );
+    let written = docker(&[
+        "exec",
+        "-u",
+        "postgres",
+        &c.name,
+        "sh",
+        "-c",
+        &format!(
+            "printf '%s\\n' \"max_prepared_transactions = '10'\" \"synchronous_commit = 'local'\" > {file}"
+        ),
+    ]);
+    assert!(written.ok, "{}", written.stderr);
+    // The configuration file still holds the old set: it is refused as a whole.
+    std::fs::write(c.config_path(), config).unwrap();
+    c.stop();
+    c.start();
+    c.wait_runs(2);
+
+    let show = |what: &str| {
+        c.superuser_sql(&format!("SHOW {what}"))
+            .stdout
+            .trim()
+            .to_owned()
+    };
+    assert_eq!(show("max_prepared_transactions"), "10", "{}", c.logs());
+    assert_eq!(show("synchronous_commit"), "on");
+    assert!(
+        c.logs()
+            .contains(r#""synchronous_commit" is not on the allowlist"#)
+    );
+    let committed = c.superuser_sql("COMMIT PREPARED 'open-across-the-upgrade'");
+    assert!(committed.ok, "{}", committed.stderr);
 }
