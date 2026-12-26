@@ -209,6 +209,8 @@ mod tests {
                 "log_min_duration_sample",
                 "log_statement_sample_rate",
                 "log_min_error_statement",
+                // From debug2 on, the text of every statement parsed.
+                "log_min_messages",
                 "log_parameter_max_length",
                 "log_parameter_max_length_on_error",
                 "debug_print_plan",

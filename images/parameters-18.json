@@ -75,7 +75,6 @@
     "log_error_verbosity": "superuser",
     "log_lock_failures": "superuser",
     "log_lock_waits": "superuser",
-    "log_min_messages": "superuser",
     "log_startup_progress_interval": "sighup",
     "log_temp_files": "superuser",
     "log_timezone": "sighup",

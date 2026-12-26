@@ -106,19 +106,19 @@ fn parameters_are_reloaded_or_wait_for_a_restart_and_say_which() {
 
     let out = c.agent(
         &["apply-parameters", "-"],
-        Some(r#"{"max_connections":150,"work_mem":"8MB","log_min_messages":"warning"}"#),
+        Some(r#"{"max_connections":150,"work_mem":"8MB","log_checkpoints":false}"#),
     );
     assert!(out.ok, "{}", out.stderr);
     let outcome: Value = serde_json::from_str(&out.stdout).unwrap();
     assert_eq!(
         outcome["reloaded"],
-        serde_json::json!(["log_min_messages", "work_mem"])
+        serde_json::json!(["log_checkpoints", "work_mem"])
     );
     assert_eq!(outcome["restart_required"], serde_json::json!([]));
 
     let out = c.agent(
         &["apply-parameters", "-"],
-        Some(r#"{"max_connections":200,"work_mem":"8MB","log_min_messages":"warning"}"#),
+        Some(r#"{"max_connections":200,"work_mem":"8MB","log_checkpoints":false}"#),
     );
     assert!(out.ok, "{}", out.stderr);
     let outcome: Value = serde_json::from_str(&out.stdout).unwrap();
@@ -150,7 +150,7 @@ fn parameters_are_reloaded_or_wait_for_a_restart_and_say_which() {
     assert_eq!(c.superuser_sql("SHOW work_mem").stdout.trim(), "8MB");
     let out = c.agent(
         &["apply-parameters", "-"],
-        Some(r#"{"max_connections":200,"work_mem":"8MB","log_min_messages":"warning"}"#),
+        Some(r#"{"max_connections":200,"work_mem":"8MB","log_checkpoints":false}"#),
     );
     assert!(
         out.ok,
