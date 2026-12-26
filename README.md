@@ -7,8 +7,8 @@ A managed database runs on an instance of its own, launched from the container O
 [container-supervisor](https://github.com/origincloudhq/container-supervisor) runs.
 That container is an **engine image**: the database engine, a few extensions, the
 backup tool [WAL-G](https://github.com/wal-g/wal-g), and this repository's agent. The
-agent is the container's process 1. It runs the engine and, later, reports to the
-managed database service.
+agent is the container's process 1. It runs the engine, reads from the managed
+database service how the engine should be, and reports how it is.
 
 The service and its reconciler are not part of this repository. The agent is, because
 it runs next to customers' data: anyone can read what it does.
@@ -18,8 +18,9 @@ it runs next to customers' data: anyone can read what it does.
 The agent is built in parts. This is the first: the `Engine` interface, its PostgreSQL
 implementation (`initialize`, `start`, `stop`, `apply_parameters`, `set_admin_hash`,
 `status`), and the images for PostgreSQL 18 and 19. The other methods of the interface
-are declared and answer "not implemented yet". How the agent talks to the service is a
-later issue; until then a configuration file and a few commands drive it.
+are declared and answer "not implemented yet". The agent's client of the database
+service is there too; without a service configured, a configuration file and a few
+commands drive it.
 
 ## What the agent does
 
@@ -92,6 +93,48 @@ later issue; until then a configuration file and a few commands drive it.
   run with a 64 MiB `/dev/shm`.
 - The supervisor's stop signal is `SIGTERM` and its grace period 30 seconds: see above.
 
+## The database service
+
+With `service.endpoint` in the configuration (`https` only, checked against the image's
+CA certificates, no redirect followed, no proxy used), a thread of the agent:
+
+- **gets the instance's token** from the metadata service
+  (`service.metadata_endpoint`, by default `http://169.254.169.254`), for the audience
+  `origincloud:database-agent`, and gets a new one when less than a minute of its five is
+  left. It is kept in memory only and never logged.
+- **reads the desired state** (`GET /v1/agent/desiredState`) and **reports**
+  (`POST /v1/agent/reports`) every 15 seconds, and reports at once (at most every two
+  seconds) when the engine's state or health changes, and once more when the agent stops.
+  After a failure it backs off from 1 second to 60, with jitter, and waits as long as
+  `Retry-After` asks. A report the service refuses as invalid or too large is logged and
+  not sent again unchanged.
+
+What the agent does with it:
+
+- The desired `parameters` are the customer's whole set; the file's `parameters` are not
+  read. A changed one is applied, or named in `pending_restart` until the engine restarts.
+  If the set is refused (a parameter the agent decides, a value the engine does not take),
+  the engine keeps the last accepted one and is reported `degraded`. An error names the
+  parameter, never its value.
+- The **first start of a new data directory waits** for a desired state for this image's
+  engine and major version. An existing one starts with the parameters last accepted,
+  service or not.
+- A refusal, an outage or an answer that cannot be read never stops or changes a running
+  engine. A desired state for another major version changes nothing; one for another
+  engine changes nothing and gets no report.
+- `health` is `healthy`, `degraded` (running, but not as desired, or the agent cannot ask
+  it) or `unavailable` (not running).
+- The administrator's password and the backup location are not in the desired state yet:
+  they still come from the configuration file, when it has them.
+
+PostgreSQL's own log, which shares the container's output, names a parameter's new value
+when it reloads (`parameter "work_mem" changed to "8MB"`). The agent's lines do not.
+
+The agent's TLS is [rustls](https://github.com/rustls/rustls) with
+[graviola](https://github.com/ctz/graviola): no C compiler is needed, and the build stays
+reproducible. It needs an `x86_64` CPU with AES, AVX2, ADX and BMI2 (most since about
+2014); on another, an agent with a service configured does not start.
+
 ## What the agent can reach
 
 - **Files:** the volume at `/var/lib/postgresql` (the only place it writes data), the
@@ -101,8 +144,8 @@ later issue; until then a configuration file and a few commands drive it.
   root, creates the two directories, and then becomes the `postgres` user (uid 999) for
   good: the engine and everything the agent does afterwards are unprivileged.
 - **Network:** the engine listens on port 5432 of the host network; the agent talks to it
-  over the local socket only. The one outgoing connection is WAL-G's, to the configured
-  backup location.
+  over the local socket only. Outgoing: the database service and the metadata service,
+  when configured, and WAL-G's connections to the configured backup location.
 - **Processes:** the engine and its tools (`initdb`, `psql`, `pg_isready`, `pg_ctl`,
   `postgres -C`), and `wal-g`.
 
@@ -117,6 +160,9 @@ later issue; until then a configuration file and a few commands drive it.
 | `apply-parameters <file>` | Makes the JSON object in the file (`-` for stdin) the customer's parameters. Prints what was reloaded and what needs a restart. |
 | `set-admin-hash` | Reads a verifier from stdin and sets it. |
 
+With a database service configured, `apply-parameters` holds only until the next desired
+state is read.
+
 The configuration file is `/etc/origin/database-agent.json` (`ORIGIN_DB_AGENT_CONFIG`).
 Every field is optional:
 
@@ -128,7 +174,8 @@ Every field is optional:
   "backup": {
     "location": "s3://bucket/prefix",
     "environment": { "AWS_REGION": "...", "AWS_ACCESS_KEY_ID": "...", "AWS_SECRET_ACCESS_KEY": "..." }
-  }
+  },
+  "service": { "endpoint": "https://..." }
 }
 ```
 

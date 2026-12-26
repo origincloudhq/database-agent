@@ -1,19 +1,25 @@
 //! The agent as the container's process 1: starts the engine, keeps it
-//! running, and stops it on `SIGTERM`.
+//! running, and stops it on `SIGTERM`. With a database service configured, the
+//! customer's parameters are what that service says.
 
 use crate::config::Config;
-use crate::engine::Engine;
+use crate::engine::{ApplyOutcome, Engine, Parameters, RunState};
 use crate::error::{Error, Result};
 use crate::instance::Instance;
 use crate::log;
 use crate::postgres::PostgresEngine;
+use crate::proc;
 use crate::scram::ScramVerifier;
+use crate::service::{self, Client, DesiredState, Details, Handle, Source, Timings};
 use crate::settings::Settings;
 use crate::signals::Signals;
 use crate::walg;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
+
+/// How long one request to the database service may take.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The engine for the image the agent is in.
 pub fn select_engine(
@@ -46,16 +52,53 @@ pub fn run(settings: &Settings, signals: &Signals) -> Result<i32> {
     let config = Config::load(&settings.config_path)?;
     let admin = config.admin_hash()?;
     let mut engine = select_engine(settings, &config, signals.stop_flag())?;
+    let mut service = Service::start(settings, &config, signals)?;
+    if service.is_some() && !config.parameters.is_empty() {
+        log::info("the parameters come from the database service: the file's are not read");
+    }
+
+    let result = run_engine(settings, signals, &config, admin, &mut engine, &mut service);
+    if let Some(service) = &service {
+        // The stop may have taken 28 of the container's 30 seconds.
+        service.handle.finish(Duration::from_secs(1));
+    }
+    result
+}
+
+fn run_engine(
+    settings: &Settings,
+    signals: &Signals,
+    config: &Config,
+    admin: Option<(String, ScramVerifier)>,
+    engine: &mut PostgresEngine,
+    service: &mut Option<Service>,
+) -> Result<i32> {
+    // A new cluster is made as the service desires it. An existing one starts
+    // without it: an outage of the service does not keep a database down.
+    if let Some(service) = service
+        && !engine.has_cluster()
+    {
+        log::info("waiting for the desired state before the first start");
+        while !service.has_desired() {
+            if signals.stop_requested() {
+                return Ok(0);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
 
     let started = (|| -> Result<()> {
         engine.initialize()?;
-        match engine.apply_parameters(&config.parameter_texts()) {
-            Ok(_) => {}
-            // As at a reload: a refused change leaves the parameters as they were.
-            Err(e @ Error::Invalid(_)) => log::info(&format!(
-                "the parameters are refused, the engine starts with the last accepted ones: {e}"
-            )),
-            Err(e) => return Err(e),
+        match service {
+            Some(service) => service.apply(engine),
+            None => match engine.apply_parameters(&config.parameter_texts()) {
+                Ok(_) => {}
+                // As at a reload: a refused change leaves the parameters as they were.
+                Err(e @ Error::Invalid(_)) => log::info(&format!(
+                    "the parameters are refused, the engine starts with the last accepted ones: {e}"
+                )),
+                Err(e) => return Err(e),
+            },
         }
         // Before the engine accepts writes: a broken backup path shows at once.
         // It is reported and the engine starts: a database that is down helps no one.
@@ -74,7 +117,7 @@ pub fn run(settings: &Settings, signals: &Signals) -> Result<i32> {
     })();
     match started {
         Ok(()) => log::info("the engine runs"),
-        Err(Error::Interrupted) => return finish(&mut engine),
+        Err(Error::Interrupted) => return finish(engine),
         Err(e) => {
             // Stop what is running, so that the exit leaves a clean cluster.
             let _ = engine.stop();
@@ -85,15 +128,18 @@ pub fn run(settings: &Settings, signals: &Signals) -> Result<i32> {
     let mut last_admin = admin;
     loop {
         if signals.stop_requested() {
-            return finish(&mut engine);
+            return finish(engine);
         }
         if signals.take_reload() {
-            match reload(settings, &mut engine, &last_admin) {
+            match reload(settings, engine, service.is_none(), &last_admin) {
                 Ok(a) => last_admin = a,
                 Err(e) => log::info(&format!(
                     "reading the configuration again failed, the engine keeps what it has: {e}"
                 )),
             }
+        }
+        if let Some(service) = service {
+            service.apply(engine);
         }
         if !engine.is_child_alive()? {
             return Err(Error::Engine(
@@ -111,14 +157,153 @@ fn finish(engine: &mut PostgresEngine) -> Result<i32> {
     Ok(0)
 }
 
+/// The database service's side of the running agent.
+struct Service {
+    handle: Handle,
+    engine: String,
+    major: String,
+    seen: u64,
+    /// Parameters the engine refused: not tried again until they change.
+    refused: Option<Parameters>,
+    /// The last desired state seen was for another version.
+    other_version: bool,
+}
+
+impl Service {
+    fn start(settings: &Settings, config: &Config, signals: &Signals) -> Result<Option<Self>> {
+        let Some(service) = &config.service else {
+            return Ok(None);
+        };
+        let client = Client::new(service, REQUEST_TIMEOUT)?;
+        // An engine of the reporter's own: it only asks, while this one starts or stops.
+        let source = Observer {
+            engine: select_engine(settings, config, Arc::default())?,
+            version: None,
+        };
+        let handle = service::spawn(
+            client,
+            Box::new(source),
+            (settings.engine.clone(), settings.major),
+            signals.stop_flag(),
+            Timings::default(),
+            Box::new(log::info),
+        );
+        Ok(Some(Self {
+            handle,
+            engine: settings.engine.clone(),
+            major: settings.major.to_string(),
+            seen: 0,
+            refused: None,
+            other_version: false,
+        }))
+    }
+
+    /// Whether a desired state for this image has been read and not yet applied.
+    fn has_desired(&mut self) -> bool {
+        let mut seen = self.seen;
+        self.handle
+            .newer_than(&mut seen)
+            .is_some_and(|d| self.is_for_this_image(&d))
+    }
+
+    fn is_for_this_image(&mut self, desired: &DesiredState) -> bool {
+        if desired.engine != self.engine {
+            return false;
+        }
+        let same = desired.engine_version == self.major;
+        if !same && !self.other_version {
+            log::info(&format!(
+                "the desired state is for another version than {}: nothing is changed",
+                self.major
+            ));
+        }
+        self.other_version = !same;
+        same
+    }
+
+    /// Makes the engine match a desired state read since the last call.
+    fn apply(&mut self, engine: &mut PostgresEngine) {
+        let Some(desired) = self.handle.newer_than(&mut self.seen) else {
+            return;
+        };
+        if !self.is_for_this_image(&desired) {
+            return;
+        }
+        let parameters = desired.parameter_texts();
+        if self.refused.as_ref() == Some(&parameters) {
+            return;
+        }
+        match engine.apply_parameters(&parameters) {
+            Ok(outcome) => {
+                if outcome != ApplyOutcome::default() {
+                    log::info(&format!(
+                        "parameters: reloaded {:?}, restart required {:?}, on the next start {:?}",
+                        outcome.reloaded, outcome.restart_required, outcome.on_next_start
+                    ));
+                }
+                self.refused = None;
+                self.handle.set_degraded(false);
+            }
+            Err(e) => {
+                log::info(&format!(
+                    "the desired parameters are not applied, the engine keeps the last accepted ones: {e}"
+                ));
+                // Any other failure may pass: the next desired state read tries again.
+                self.refused = matches!(e, Error::Invalid(_)).then_some(parameters);
+                self.handle.set_degraded(true);
+            }
+        }
+    }
+}
+
+/// What the reporter asks the engine.
+struct Observer {
+    engine: PostgresEngine,
+    /// The last version the engine gave.
+    version: Option<String>,
+}
+
+impl Source for Observer {
+    fn state(&mut self) -> RunState {
+        self.engine.run_state().unwrap_or(RunState::Stopped)
+    }
+
+    fn details(&mut self) -> Details {
+        match self.engine.status() {
+            Ok(status) => {
+                self.version = status.version.clone();
+                Details {
+                    version: status.version,
+                    pending_restart: status.pending_restart,
+                    failed: false,
+                }
+            }
+            Err(_) => Details {
+                version: self
+                    .version
+                    .clone()
+                    .or_else(|| self.engine.program_version().ok()),
+                pending_restart: Vec::new(),
+                failed: true,
+            },
+        }
+    }
+}
+
 fn reload(
     settings: &Settings,
     engine: &mut PostgresEngine,
+    // Without a database service, the parameters are the file's.
+    file_parameters: bool,
     last: &Option<(String, ScramVerifier)>,
 ) -> Result<Option<(String, ScramVerifier)>> {
     let config = Config::load(&settings.config_path)?;
-    let applied = engine.apply_parameters(&config.parameter_texts());
-    if let Ok(outcome) = &applied {
+    let applied = if file_parameters {
+        engine.apply_parameters(&config.parameter_texts())
+    } else {
+        Ok(ApplyOutcome::default())
+    };
+    if file_parameters && let Ok(outcome) = &applied {
         log::info(&format!(
             "parameters: reloaded {:?}, restart required {:?}",
             outcome.reloaded, outcome.restart_required
@@ -143,6 +328,10 @@ fn reap_orphans() {
     if unsafe { libc::getpid() } != 1 {
         return;
     }
+    // Another thread runs a program: its status is not ours to take. Next time.
+    let Ok(_none_running) = proc::CHILDREN.try_write() else {
+        return;
+    };
     // The engine's own status is read by `try_wait` before this runs; what is
     // left here belongs to no one.
     let mut status = 0;

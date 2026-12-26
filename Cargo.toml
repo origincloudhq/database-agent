@@ -1,6 +1,6 @@
 [package]
 name = "origin-database-agent"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Runs the database engine inside the container of an Origin Cloud managed database"
 license = "Apache-2.0"
@@ -19,6 +19,18 @@ path = "src/main.rs"
 libc = "0.2.192"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.157"
+# HTTPS to the managed database service: rustls, the server's certificate
+# checked against the CA certificates of the image. graviola's cryptography is
+# Rust and assembly the Rust compiler builds: no C compiler, so the binary stays
+# reproducible from rust-toolchain.toml and Cargo.lock alone.
+ureq = { version = "3.3", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+rustls-graviola = "0.4"
+rustls-native-certs = "0.8"
+
+# The tests' certificates.
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 
 # The release binary (release/build.sh): small, and the same bytes for the same
 # source. Debug info and symbols are left out; codegen-units = 1 and LTO make
