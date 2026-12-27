@@ -286,6 +286,8 @@ impl PostgresEngine {
              # An error's message stays in the log, the statement that failed does not: a\n\
              # failed ALTER ROLE ... PASSWORD would write the password there.\n\
              log_min_error_statement = panic\n\
+             # Also no statement in an error's CONTEXT, QUERY or DETAIL lines.\n\
+             log_error_verbosity = terse\n\
              {includes}\n",
             socket = params::quote(&self.settings.run_dir.to_string_lossy()),
         )

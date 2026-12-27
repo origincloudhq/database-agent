@@ -209,6 +209,8 @@ mod tests {
                 "log_min_duration_sample",
                 "log_statement_sample_rate",
                 "log_min_error_statement",
+                // Above terse, an error's CONTEXT, QUERY and DETAIL lines.
+                "log_error_verbosity",
                 // From debug2 on, the text of every statement parsed.
                 "log_min_messages",
                 "log_parameter_max_length",
