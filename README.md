@@ -55,7 +55,7 @@ commands drive it.
   password statement says nothing of its text. The tests check that no log line and no
   statistics view holds it, with the customer's most talkative settings.
 - **Is not stopped by the customer's settings.** Its sessions turn off read-only
-  transactions and the statement, lock and transaction timeouts.
+  transactions and the statement, lock and transaction timeouts, and run at `read committed`.
 - **Applies parameters under PostgreSQL's own names** (`max_connections`). It checks them
   with the engine (`postgres -C`) before they stay, writes them to
   `conf.d/20-parameters.conf`, reloads, and says which parameters took effect through
@@ -99,7 +99,8 @@ and each image carries its own at `/usr/share/origin-database-agent/parameters-<
 so that the service's list can be checked against it.
 
 The lists hold common tuning parameters: memory, connections, timeouts, autovacuum,
-checkpoints and WAL size, the planner, parallelism, and logging and statistics. They hold
+checkpoints and WAL size, the planner, parallelism, logging and statistics, the default
+isolation level of transactions and the recording of commit times. They hold
 no setting that logs statements for being run or slow (`log_statement`,
 `log_min_duration_statement`, sampling, `debug_print_*`), none that logs bound values
 (`log_parameter_max_length*`), not `log_min_error_statement`, and not `log_min_messages`,

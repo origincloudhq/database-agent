@@ -175,6 +175,43 @@ fn parameters_are_reloaded_or_wait_for_a_restart_and_say_which() {
 
 #[test]
 #[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn the_isolation_level_is_reloaded_and_commit_timestamps_wait_for_a_restart() {
+    const PARAMETERS: &str = r#"{"max_connections":150,"default_transaction_isolation":"repeatable read","track_commit_timestamp":"on"}"#;
+    let c = started();
+    let show = |what: &str| {
+        c.admin_sql(PASSWORD_A, &format!("SHOW {what}"))
+            .stdout
+            .trim()
+            .to_owned()
+    };
+    assert_eq!(show("default_transaction_isolation"), "read committed");
+    assert_eq!(show("track_commit_timestamp"), "off");
+
+    let out = c.agent(&["apply-parameters", "-"], Some(PARAMETERS));
+    assert!(out.ok, "{}", out.stderr);
+    let outcome: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(
+        outcome["reloaded"],
+        serde_json::json!(["default_transaction_isolation"])
+    );
+    assert_eq!(
+        outcome["restart_required"],
+        serde_json::json!(["track_commit_timestamp"])
+    );
+    assert_eq!(show("default_transaction_isolation"), "repeatable read");
+    assert_eq!(show("track_commit_timestamp"), "off");
+
+    // A start takes the configuration file's parameters.
+    std::fs::write(c.config_path(), config_with(HASH_A, PARAMETERS)).unwrap();
+    c.stop();
+    c.start();
+    c.wait_runs(2);
+    assert_eq!(show("default_transaction_isolation"), "repeatable read");
+    assert_eq!(show("track_commit_timestamp"), "on");
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
 fn sighup_reads_the_configuration_again() {
     let c = started();
     let cfg = config_with(HASH_A, r#"{"max_connections":150,"work_mem":"7MB"}"#);
