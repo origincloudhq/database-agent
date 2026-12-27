@@ -103,12 +103,24 @@ checkpoints and WAL size, the planner, parallelism, logging and statistics, the 
 isolation level of transactions and the recording of commit times. They hold
 no setting that logs statements for being run or slow (`log_statement`,
 `log_min_duration_statement`, sampling, `debug_print_*`), none that logs bound values
-(`log_parameter_max_length*`), not `log_min_error_statement`, and not `log_min_messages`,
-which from `debug2` on logs the text of every statement parsed. `log_lock_waits`,
-`log_lock_failures` and `log_temp_files` are on them: their messages carry the statement's
-text as the client sent it, without bound values, as the server's error messages do by
-default. That text includes every literal written into the statement, a plain-text
-password of `ALTER ROLE ... PASSWORD` among them.
+(`log_parameter_max_length*`), not `log_min_error_statement` or `log_error_verbosity`, and
+not `log_min_messages`, which from `debug2` on logs the text of every statement parsed.
+
+The agent sets two of these itself, for every major version, and the customer cannot change
+them: `log_min_error_statement = panic` and `log_error_verbosity = terse`. The platform
+collects the engine's log, and a statement can carry a password. PostgreSQL's defaults
+write the text of a failed statement there: a failed `ALTER ROLE ... PASSWORD '...'`
+(a typo in the role's name is enough) would leave the password in plain text. `panic`
+drops the `STATEMENT:` line. The statement would still be in the `CONTEXT:` line of a
+failure inside a function or `DO` block, in the `QUERY:` line of a syntax error in
+`EXECUTE`, and in the `DETAIL:` of a deadlock, which `terse` drops. The price is that the
+log has no `DETAIL`, `HINT` or `CONTEXT` lines at all: a customer sees what failed, but
+not which statement, and gets less to diagnose it with. An error's own message stays, and
+where it quotes a literal of the statement (`invalid input syntax for type integer:
+"..."`), the literal is in the log: no setting prevents that.
+
+`log_lock_waits`, `log_lock_failures` and `log_temp_files` are on the lists. Under these
+two settings their messages name the process, the lock or the file, not the statement.
 
 `max_prepared_transactions` is on the lists with the memory settings. An abandoned
 prepared transaction holds its locks and holds back vacuum. While one is open, the value
@@ -116,8 +128,9 @@ must stay at least the number of open ones, or the engine does not start until i
 again.
 
 Version 0.1.0 accepted more names than the lists hold, such as `search_path`, `TimeZone`,
-`synchronous_commit` and `log_min_messages`. The first start of a later version removes them from
-`20-parameters.conf`, and says so in the log.
+`synchronous_commit` and `log_min_messages`, and version 0.2.0 accepted `log_error_verbosity`.
+The first start of a later version removes them from `20-parameters.conf`, and says so in the
+log.
 
 To add a parameter:
 

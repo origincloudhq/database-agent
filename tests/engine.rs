@@ -520,6 +520,55 @@ fn no_log_line_and_no_statistics_view_holds_the_password_hash() {
 
 #[test]
 #[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn a_failed_statements_text_is_not_in_the_log() {
+    // With temporary files logged: a message that would carry the statement too.
+    let c = Container::run(&Options {
+        config: &config_with(HASH_A, r#"{"log_temp_files":0,"work_mem":"64kB"}"#),
+        env: &[],
+    });
+    c.wait_runs(1);
+    let secret = "pw-of-a-failed-statement-7f3a";
+    for failing in [
+        // A typo in the role's name: the statement fails, and carries a password.
+        format!("ALTER ROLE no_such_rolle PASSWORD '{secret}'"),
+        // A run-time error: its message does not repeat the literal.
+        format!("SELECT 1/0, '{secret}'"),
+        // Inside a block: the statement would be in the error's CONTEXT.
+        format!("DO $$ BEGIN ALTER ROLE no_such_rolle_in_a_block PASSWORD '{secret}'; END $$"),
+        // A syntax error in EXECUTE: the statement would be in the error's QUERY.
+        format!("DO $$ BEGIN EXECUTE 'SELEC ''{secret}'''; END $$"),
+    ] {
+        let failed = c.admin_sql(PASSWORD_A, &failing);
+        assert!(!failed.ok, "{failing}");
+    }
+    let sorted = c.admin_sql(
+        PASSWORD_A,
+        &format!("SELECT g, '{secret}' FROM generate_series(1, 20000) g ORDER BY g DESC"),
+    );
+    assert!(sorted.ok, "{}", sorted.stderr);
+
+    let log = c.logs();
+    // The log talks about each of them: the checks below looked at a log that would show them.
+    for message in [
+        r#""no_such_rolle""#,
+        "division by zero",
+        r#""no_such_rolle_in_a_block""#,
+        r#"syntax error at or near "SELEC""#,
+        "temporary file:",
+    ] {
+        assert!(log.contains(message), "{message} is not in the log:\n{log}");
+    }
+    assert!(
+        !log.contains(secret),
+        "the log holds a statement's text:\n{log}"
+    );
+    for line in ["STATEMENT:", "CONTEXT:", "QUERY:", "DETAIL:"] {
+        assert!(!log.contains(line), "{line} is in the log:\n{log}");
+    }
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
 fn the_customers_settings_do_not_stop_the_agents_own_work() {
     // None of them is the customer's to set: the superuser does. They are in
     // force at the next start, when the agent creates the extensions and the admin.

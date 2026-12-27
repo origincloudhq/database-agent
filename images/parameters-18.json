@@ -73,7 +73,6 @@
     "log_checkpoints": "sighup",
     "log_connections": "superuser-backend",
     "log_disconnections": "superuser-backend",
-    "log_error_verbosity": "superuser",
     "log_lock_failures": "superuser",
     "log_lock_waits": "superuser",
     "log_startup_progress_interval": "sighup",
