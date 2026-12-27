@@ -4,6 +4,7 @@
 
 mod common;
 
+use common::authority::{Authority, NAME, answer_with};
 use common::*;
 use serde_json::Value;
 
@@ -832,6 +833,8 @@ fn the_database_service_drives_the_engine_and_hears_how_it_is() {
         &stub.agent_args(),
     );
 
+    stub.certify_by(0, &Authority::default());
+
     // The first start waits: no cluster is made while the service says nothing.
     stub.wait_report(0, &[r#""state":"stopped""#, r#""health":"unavailable""#]);
     assert_eq!(c.runs(), 0, "{}", c.logs());
@@ -1016,4 +1019,263 @@ fn an_upgrade_keeps_what_an_open_prepared_transaction_needs() {
     );
     let committed = c.superuser_sql("COMMIT PREPARED 'open-across-the-upgrade'");
     assert!(committed.ok, "{}", committed.stderr);
+}
+
+/// The admin over the network, with more of libpq's connection string.
+fn connect(c: &Container, password: &str, options: &str) -> Output {
+    c.sql_as(
+        "admin",
+        password,
+        &format!("dbname=postgres {options}"),
+        "SELECT 1",
+    )
+}
+
+/// As a client that verifies the server: `sslmode=verify-full` against `authority`.
+fn connect_verified(c: &Container, password: &str, authority: &Authority) -> Output {
+    let put = docker_stdin(
+        &["exec", "-i", &c.name, "sh", "-c", "cat > /tmp/ca.pem"],
+        Some(&authority.certificate()),
+    );
+    assert!(put.ok, "{}", put.stderr);
+    connect(
+        c,
+        password,
+        &format!("host={NAME} hostaddr=127.0.0.1 sslmode=verify-full sslrootcert=/tmp/ca.pem"),
+    )
+}
+
+fn until(what: &str, c: &Container, done: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    while !done() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "waited in vain for {what}:\n{}",
+            c.logs()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
+fn shown(c: &Container, what: &str) -> String {
+    c.superuser_sql(&format!("SHOW {what}"))
+        .stdout
+        .trim()
+        .to_owned()
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn every_network_connection_needs_tls() {
+    let c = started();
+    for allowed in [
+        "sslmode=require",
+        "sslmode=require ssl_min_protocol_version=TLSv1.2",
+    ] {
+        let out = connect(&c, PASSWORD_A, allowed);
+        assert!(out.ok, "{allowed}: {}", out.stderr);
+    }
+    let plain = connect(&c, PASSWORD_A, "sslmode=disable");
+    assert!(!plain.ok);
+    assert!(plain.stderr.contains("pg_hba.conf"), "{}", plain.stderr);
+    assert_eq!(shown(&c, "ssl_min_protocol_version"), "TLSv1.2");
+
+    // No parameter changes it.
+    for name in [
+        "ssl",
+        "ssl_min_protocol_version",
+        "ssl_cert_file",
+        "hba_file",
+    ] {
+        let out = c.agent(
+            &["apply-parameters", "-"],
+            Some(&format!(r#"{{"{name}":"off"}}"#)),
+        );
+        assert!(
+            out.stderr.contains("not on the allowlist"),
+            "{}",
+            out.stderr
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn before_the_first_certificate_no_one_comes_in_over_the_network() {
+    // A service that serves neither certificates nor the administrator.
+    let stub = Stub::start();
+    stub.desire(&format!(
+        r#"{{"engine":"postgresql","engine_version":"{}","parameters":{{}}}}"#,
+        major()
+    ));
+    let c = Container::run_with(
+        &Options {
+            config: &format!(
+                r#"{{"admin":{{"password_hash":"{HASH_A}"}},"service":{{"endpoint":"https://stub:8443","metadata_endpoint":"http://stub:8080"}}}}"#
+            ),
+            env: &[],
+        },
+        &stub.agent_args(),
+    );
+    c.wait_runs(1);
+    stub.wait_report(0, &[r#""state":"running""#, r#""health":"degraded""#]);
+    assert_eq!(shown(&c, "ssl"), "off");
+    for mode in ["sslmode=disable", "sslmode=prefer", "sslmode=require"] {
+        assert!(!connect(&c, PASSWORD_A, mode).ok, "{mode}");
+    }
+    // It asks again, and goes on reading and reporting.
+    until("a second request", &c, || {
+        stub.signing_requests().len() >= 2
+    });
+    assert!(
+        stub.reports()
+            .iter()
+            .all(|r| !r.contains("certificate_expires_at") && !r.contains("admin_password")),
+        "{:?}",
+        stub.reports()
+    );
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn the_services_certificate_and_password_reach_the_engine_and_are_renewed() {
+    let desired = |version: &str, hash: &str| {
+        format!(
+            r#"{{"engine":"postgresql","engine_version":"{}","parameters":{{}},"admin":{{"user":"admin","password_version":"{version}","password_verifier":"{hash}"}}}}"#,
+            major()
+        )
+    };
+    let stub = Stub::start();
+    stub.desire(&desired("v-1", HASH_A));
+    // A password in the file, which the service's replaces for good.
+    let c = Container::run_with(
+        &Options {
+            config: &format!(
+                r#"{{"admin":{{"password_hash":"{HASH_A}"}},"service":{{"endpoint":"https://stub:8443","metadata_endpoint":"http://stub:8080"}}}}"#
+            ),
+            env: &[],
+        },
+        &stub.agent_args(),
+    );
+    let first = Authority::default();
+    // Renewed at once: the agent waits a minute between two all the same.
+    stub.certify(0, |body| {
+        first.answer(body, "2001-01-01T00:00:00Z", VALID_UNTIL)
+    });
+    c.wait_runs(1);
+    stub.wait_report(
+        0,
+        &[
+            r#""health":"healthy""#,
+            r#""admin_password_version":"v-1""#,
+            r#""certificate_expires_at":"2099-01-01T00:00:00Z""#,
+        ],
+    );
+    let out = connect_verified(&c, PASSWORD_A, &first);
+    assert!(out.ok, "{}\n{}", out.stderr, c.logs());
+
+    // The key: the engine's user's alone, and in no backup of the data directory.
+    let exec = |script: &str| docker(&["exec", "-u", "postgres", &c.name, "sh", "-c", script]);
+    let mode = exec("stat -c '%a %U' /var/lib/postgresql/tls /var/lib/postgresql/tls/server.pem");
+    assert_eq!(mode.stdout.trim(), "700 postgres\n600 postgres");
+    let found = exec(&format!(
+        "grep -rl 'PRIVATE KEY' /var/lib/postgresql/{}/data",
+        major()
+    ));
+    assert_eq!(found.stdout.trim(), "");
+
+    // A rotation: done with the report of its version.
+    stub.desire(&desired("v-2", HASH_B));
+    stub.wait_report(0, &[r#""admin_password_version":"v-2""#]);
+    assert!(connect(&c, PASSWORD_B, "sslmode=require").ok);
+    assert!(!connect(&c, PASSWORD_A, "sslmode=require").ok);
+
+    // A renewal the engine cannot load: it goes on with the certificate it has.
+    let started_at = c.superuser_sql("SELECT pg_postmaster_start_time()").stdout;
+    let second = Authority::default();
+    stub.certify(1, |body| {
+        let answer: Value =
+            serde_json::from_str(&second.answer(body, VALID_UNTIL, VALID_UNTIL)).unwrap();
+        let chain = answer["certificate_chain"].as_str().unwrap();
+        answer_with(
+            &format!("{chain}{NO_CERTIFICATE}"),
+            VALID_UNTIL,
+            "2097-01-01T00:00:00Z",
+        )
+    });
+    until("the refusal", &c, || {
+        c.logs().contains("the new certificate is not in place")
+    });
+    assert!(connect_verified(&c, PASSWORD_B, &first).ok, "{}", c.logs());
+
+    // The next one is loaded without a restart.
+    stub.certify(2, |body| {
+        second.answer(body, VALID_UNTIL, "2098-01-01T00:00:00Z")
+    });
+    stub.wait_report(0, &[r#""certificate_expires_at":"2098-01-01T00:00:00Z""#]);
+    assert!(connect_verified(&c, PASSWORD_B, &second).ok, "{}", c.logs());
+    assert!(!connect_verified(&c, PASSWORD_B, &first).ok);
+    assert_eq!(
+        c.superuser_sql("SELECT pg_postmaster_start_time()").stdout,
+        started_at
+    );
+    assert!(
+        !stub.reports().iter().any(|r| r.contains("2097-01-01")),
+        "{:?}",
+        stub.reports()
+    );
+
+    // A password changed with SQL gives way to the service's at the next start.
+    assert!(
+        c.superuser_sql("ALTER ROLE admin PASSWORD 'changed with SQL'")
+            .ok
+    );
+    c.stop();
+    c.start();
+    c.wait_runs(2);
+    until("the service's password", &c, || {
+        connect(&c, PASSWORD_B, "sslmode=require").ok
+    });
+
+    // Without the service, a restart serves the certificate at once, and the
+    // file's password does not come back over the rotated one.
+    stub.stop();
+    c.stop();
+    c.start();
+    c.wait_runs(3);
+    let out = connect_verified(&c, PASSWORD_B, &second);
+    assert!(out.ok, "{}\n{}", out.stderr, c.logs());
+    assert!(!connect(&c, PASSWORD_A, "sslmode=require").ok);
+
+    let log = c.logs();
+    assert!(!log.contains("PRIVATE KEY"), "{log}");
+    for hash in [HASH_A, HASH_B] {
+        let (_, keys) = hash.rsplit_once('$').unwrap();
+        for part in keys.split(':') {
+            assert!(!log.contains(part), "{log}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn a_certificate_the_engine_cannot_load_does_not_keep_it_down() {
+    let signed = rcgen::generate_simple_self_signed(vec![NAME.into()]).unwrap();
+    let broken = certificate_file(
+        &signed.signing_key.serialize_pem(),
+        &format!("{}{NO_CERTIFICATE}", signed.cert.pem()),
+    );
+    let c = Container::launch(
+        &Options {
+            config: &config_with(HASH_A, "{}"),
+            env: &[],
+        },
+        &[],
+        Some(&broken),
+    );
+    c.wait_runs(1);
+    assert_eq!(shown(&c, "ssl"), "off", "{}", c.logs());
+    assert!(c.logs().contains("which is removed"), "{}", c.logs());
+    let left = docker(&["exec", &c.name, "ls", "/var/lib/postgresql/tls"]);
+    assert_eq!(left.stdout.trim(), "");
 }

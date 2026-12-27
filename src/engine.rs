@@ -3,9 +3,10 @@
 //! One implementation per engine, selected by the image the agent ships in
 //! (`ORIGIN_DB_ENGINE`). PostgreSQL's is `postgres::PostgresEngine`.
 //!
-//! The methods after `status` are declared so that the interface is whole; each
+//! The methods after `serves_certificate` are declared so that the interface is whole; each
 //! comes with its own issue and answers `NotImplemented` until then.
 
+use crate::certificate::Certificate;
 use crate::error::{Error, Result};
 use crate::scram::ScramVerifier;
 use serde::Serialize;
@@ -84,6 +85,12 @@ pub trait Engine {
     /// Sets the admin user's password, given as a SCRAM-SHA-256 verifier.
     fn set_admin_hash(&mut self, hash: &ScramVerifier) -> Result<()>;
     fn status(&mut self) -> Result<Status>;
+    /// Replaces the certificate the engine serves to clients, without a restart.
+    /// `true` when the engine is seen to serve it, `false` when it could not be
+    /// asked. One it does not take is an error, and the one before stays.
+    fn set_certificate(&mut self, certificate: &Certificate) -> Result<bool>;
+    /// Whether the engine serves `certificate`; `None` when it cannot be asked.
+    fn serves_certificate(&mut self, certificate: &Certificate) -> Option<bool>;
 
     fn configure_replication(&mut self, _role: ReplicationRole) -> Result<()> {
         Err(Error::NotImplemented("configure_replication"))

@@ -26,11 +26,13 @@ serde_json = "1.0.157"
 ureq = { version = "3.3", default-features = false, features = ["rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 rustls-graviola = "0.4"
+# The key of the engine's certificate, and its signing request.
+graviola = "0.4"
 rustls-native-certs = "0.8"
 
 # The tests' certificates.
 [dev-dependencies]
-rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring", "x509-parser"] }
 
 # The release binary (release/build.sh): small, and the same bytes for the same
 # source. Debug info and symbols are left out; codegen-units = 1 and LTO make

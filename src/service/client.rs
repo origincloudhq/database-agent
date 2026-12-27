@@ -3,10 +3,10 @@
 //! token only reaches the host it is meant for. No error holds a token or a
 //! value of a parameter.
 
-use super::api::{DesiredState, Report};
+use super::api::{DesiredState, Issued, Report, SigningRequest};
 use crate::config::ServiceConfig;
+use crate::crypto;
 use crate::error::{Error, Result};
-use rustls::crypto::CryptoProvider;
 use serde::Deserialize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -112,7 +112,7 @@ impl Client {
             .ok_or_else(|| Error::Config("service.metadata_endpoint is not a URL".into()))?;
         let tls = TlsConfig::builder()
             .root_certs(RootCerts::Specific(Arc::new(roots)))
-            .unversioned_rustls_crypto_provider(Arc::new(provider()?))
+            .unversioned_rustls_crypto_provider(Arc::new(crypto::provider()?))
             .build();
         let agent = |https_only: bool| {
             Agent::config_builder()
@@ -142,15 +142,21 @@ impl Client {
         self
     }
 
-    pub fn desired_state(&mut self) -> std::result::Result<DesiredState, Failure> {
+    /// `admin_password_version` names the password set since the agent started:
+    /// the service then leaves its verifier out.
+    pub fn desired_state(
+        &mut self,
+        admin_password_version: Option<&str>,
+    ) -> std::result::Result<DesiredState, Failure> {
         let authorization = self.authorization()?;
-        let answer = read(
-            self.api
-                .get(format!("{}/v1/agent/desiredState", self.endpoint))
-                .header("Authorization", &authorization)
-                .call(),
-            "the service",
-        )?;
+        let mut request = self
+            .api
+            .get(format!("{}/v1/agent/desiredState", self.endpoint))
+            .header("Authorization", &authorization);
+        if let Some(version) = admin_password_version {
+            request = request.query("admin_password_version", version);
+        }
+        let answer = read(request.call(), "the service")?;
         if answer.status != 200 {
             return Err(self.failure(answer));
         }
@@ -179,6 +185,33 @@ impl Client {
             204 => Ok(()),
             _ => Err(self.failure(answer)),
         }
+    }
+
+    /// Asks for a certificate for the key that signed `signing_request`.
+    pub fn certificate(&mut self, signing_request: &str) -> std::result::Result<Issued, Failure> {
+        let authorization = self.authorization()?;
+        let body = serde_json::to_vec(&SigningRequest {
+            certificate_signing_request: signing_request,
+        })
+        .expect("plain data");
+        let answer = read(
+            self.api
+                .post(format!("{}/v1/agent/certificates", self.endpoint))
+                .header("Authorization", &authorization)
+                .header("Content-Type", "application/json")
+                .send(&body[..]),
+            "the service",
+        )?;
+        if answer.status != 200 {
+            return Err(self.failure(answer));
+        }
+        serde_json::from_slice(&answer.body).map_err(|e| {
+            Failure::Unreadable(format!(
+                "the certificate cannot be read (line {}, column {})",
+                e.line(),
+                e.column()
+            ))
+        })
     }
 
     fn failure(&mut self, answer: Answer) -> Failure {
@@ -226,24 +259,6 @@ impl Client {
         self.token = Some((token, asked));
         Ok(header)
     }
-}
-
-/// graviola panics on a CPU without what it needs: asked first.
-fn provider() -> Result<CryptoProvider> {
-    #[cfg(target_arch = "x86_64")]
-    if !(std::arch::is_x86_feature_detected!("aes")
-        && std::arch::is_x86_feature_detected!("pclmulqdq")
-        && std::arch::is_x86_feature_detected!("ssse3")
-        && std::arch::is_x86_feature_detected!("avx")
-        && std::arch::is_x86_feature_detected!("avx2")
-        && std::arch::is_x86_feature_detected!("adx")
-        && std::arch::is_x86_feature_detected!("bmi2"))
-    {
-        return Err(Error::Config(
-            "this CPU lacks what the agent's TLS needs (AES, AVX2, ADX, BMI2)".into(),
-        ));
-    }
-    Ok(rustls_graviola::default_provider())
 }
 
 /// `url` without its trailing `/`, when it has one of `schemes`, a host, and

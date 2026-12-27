@@ -1,9 +1,13 @@
 //! The agent's client against a stub of the service's contract, over TLS, and
 //! of the metadata service. No engine is needed.
 
+mod authority;
+
+use authority::Authority;
+use origin_database_agent::certificate::{Certificate, Served, probe};
 use origin_database_agent::config::ServiceConfig;
 use origin_database_agent::engine::RunState;
-use origin_database_agent::service::{self, Client, Details, Handle, Source, Timings};
+use origin_database_agent::service::{self, Certifier, Client, Details, Handle, Source, Timings};
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -15,6 +19,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const SECRET_VALUE: &str = "value-that-stays-secret";
+const VERIFIER: &str = "verifier-secret";
+/// Far enough for every test.
+const VALID_UNTIL: &str = "2099-01-01T00:00:00Z";
 
 #[derive(Clone, Debug)]
 struct Request {
@@ -64,6 +71,10 @@ fn refusal_body(code: &str) -> String {
 struct Script {
     desired: VecDeque<Reply>,
     reports: VecDeque<Reply>,
+    /// Without one queued, the request is signed.
+    certificates: VecDeque<Reply>,
+    /// Of the certificates signed, when the next is to be asked for.
+    renew_after: Option<&'static str>,
 }
 
 #[derive(Default)]
@@ -71,12 +82,19 @@ struct Stub {
     script: Mutex<Script>,
     requests: Mutex<Vec<Request>>,
     tokens: AtomicU32,
+    authority: Authority,
 }
 
 impl Stub {
     fn answer(&self, request: &Request) -> Reply {
         let mut script = self.script.lock().unwrap();
-        match request.line.as_str() {
+        let line = request.line.as_str();
+        // The desired state's query names the password's version.
+        let path = match line.split_once('?') {
+            Some((path, _)) if path.starts_with("GET /v1/") => path,
+            _ => line,
+        };
+        match path {
             "PUT /latest/api/token" => reply(200, "session-secret"),
             "GET /latest/meta-data/service-account/token?audience=origincloud:database-agent" => {
                 let n = self.tokens.fetch_add(1, Ordering::SeqCst) + 1;
@@ -89,6 +107,14 @@ impl Stub {
             "POST /v1/agent/reports" => {
                 script.reports.pop_front().unwrap_or_else(|| reply(204, ""))
             }
+            "POST /v1/agent/certificates" => script.certificates.pop_front().unwrap_or_else(|| {
+                let renew_after = script.renew_after.unwrap_or(VALID_UNTIL);
+                reply(
+                    200,
+                    self.authority
+                        .answer(&request.body, renew_after, VALID_UNTIL),
+                )
+            }),
             _ => reply(404, ""),
         }
     }
@@ -264,6 +290,7 @@ impl Agent {
             timings,
             Box::new(move |m| sink.lock().unwrap().push(m.to_owned())),
         );
+        handle.set_certificate(Some(VALID_UNTIL));
         Agent {
             handle,
             engine,
@@ -335,7 +362,7 @@ fn reads_the_desired_state_and_reports_with_the_instances_token() {
     assert_eq!(
         services.stub.reports()[0],
         json!({"state": "running", "health": "healthy", "engine_minor_version": "18.4",
-               "pending_restart": ["max_connections"]})
+               "pending_restart": ["max_connections"], "certificate_expires_at": VALID_UNTIL})
     );
     // One token for all of it, asked for with the session.
     assert_eq!(services.stub.tokens.load(Ordering::SeqCst), 1);
@@ -553,7 +580,7 @@ fn a_certificate_of_no_trusted_root_is_refused() {
         Duration::from_secs(5),
     )
     .unwrap();
-    assert!(client.desired_state().is_err());
+    assert!(client.desired_state(None).is_err());
     assert!(services.stub.requests("GET /v1/").is_empty());
 }
 
@@ -562,10 +589,277 @@ fn a_token_near_its_end_is_replaced() {
     let services = services();
     let mut client =
         client(&services, Duration::from_secs(5)).renewing_before(Duration::from_secs(299));
-    client.desired_state().unwrap();
-    client.desired_state().unwrap();
+    client.desired_state(None).unwrap();
+    client.desired_state(None).unwrap();
     assert_eq!(services.stub.tokens.load(Ordering::SeqCst), 1);
     thread::sleep(Duration::from_millis(1100));
-    client.desired_state().unwrap();
+    client.desired_state(None).unwrap();
     assert_eq!(services.stub.tokens.load(Ordering::SeqCst), 2);
+}
+
+fn desired_with_admin(version: &str, verifier: Option<&str>) -> Reply {
+    let mut admin = json!({"user": "admin", "password_version": version});
+    if let Some(verifier) = verifier {
+        admin["password_verifier"] = verifier.into();
+    }
+    reply(
+        200,
+        json!({"engine": "postgresql", "engine_version": "18", "parameters": {}, "admin": admin})
+            .to_string(),
+    )
+}
+
+#[test]
+fn a_password_is_degraded_until_set_and_then_named_in_the_query_and_the_report() {
+    let services = services();
+    let waiting = desired_with_admin("v-1", Some(VERIFIER));
+    queue_desired(&services, std::iter::repeat_n(waiting, 1));
+    queue_desired(
+        &services,
+        std::iter::repeat_n(desired_with_admin("v-1", None), 200),
+    );
+    let agent = start(&services);
+    wait("a degraded report", || {
+        services
+            .stub
+            .reports()
+            .iter()
+            .any(|r| r["health"] == "degraded")
+    });
+    assert!(
+        services
+            .stub
+            .reports()
+            .iter()
+            .all(|r| r.get("admin_password_version").is_none())
+    );
+    assert_eq!(
+        services.stub.requests("GET /v1/")[0].line,
+        "GET /v1/agent/desiredState"
+    );
+    let mut seen = 0;
+    let desired = agent.handle.newer_than(&mut seen).unwrap();
+    assert!(!format!("{desired:?}").contains(VERIFIER));
+
+    agent.handle.set_admin_password_version("v-1");
+    wait("the confirmation", || {
+        services
+            .stub
+            .reports()
+            .iter()
+            .any(|r| r["admin_password_version"] == "v-1" && r["health"] == "healthy")
+    });
+    wait("the query", || {
+        services
+            .stub
+            .requests("GET /v1/")
+            .iter()
+            .any(|r| r.line == "GET /v1/agent/desiredState?admin_password_version=v-1")
+    });
+    // The verifier is not kept once the password is set.
+    let mut seen = 0;
+    let desired = agent.handle.newer_than(&mut seen).unwrap();
+    assert!(desired.admin.as_ref().unwrap().password_verifier.is_none());
+
+    // A version the agent has not set, and no verifier: the old one is reported.
+    queue_desired_first(&services, desired_with_admin("v-2", None));
+    wait("degraded again", || {
+        services
+            .stub
+            .reports()
+            .last()
+            .is_some_and(|r| r["health"] == "degraded" && r["admin_password_version"] == "v-1")
+    });
+    agent.assert_log_holds_no_secret();
+}
+
+/// Answers with `next` from the next read on, for good.
+fn queue_desired_first(services: &Services, next: Reply) {
+    let mut script = services.stub.script.lock().unwrap();
+    script.desired.clear();
+    script.desired.extend(std::iter::repeat_n(next, 200));
+}
+
+#[test]
+fn without_a_valid_certificate_a_running_engine_is_degraded() {
+    let services = services();
+    let agent = start(&services);
+    wait("healthy", || {
+        services
+            .stub
+            .reports()
+            .last()
+            .is_some_and(|r| r["health"] == "healthy")
+    });
+    for (certificate, what) in [(None, "none"), (Some("2001-01-01T00:00:00Z"), "expired")] {
+        let before = services.stub.reports().len();
+        agent.handle.set_certificate(certificate);
+        wait(what, || services.stub.reports().len() > before);
+        let report = services.stub.reports().pop().unwrap();
+        assert_eq!(report["health"], "degraded", "{what}");
+        assert_eq!(
+            report.get("certificate_expires_at").and_then(Value::as_str),
+            certificate,
+            "{what}"
+        );
+    }
+    // An engine that accepts nothing serves none.
+    agent.engine.set(RunState::Starting);
+    wait("the state", || {
+        let last = services.stub.reports().pop().unwrap();
+        last["state"] == "starting" && last.get("certificate_expires_at").is_none()
+    });
+}
+
+fn certifier(services: &Services, log: &Arc<Mutex<Vec<String>>>) -> Certifier {
+    let sink = log.clone();
+    service::spawn_certifier(
+        client(services, Duration::from_secs(5)),
+        None,
+        quick(),
+        Box::new(move |m| sink.lock().unwrap().push(m.to_owned())),
+    )
+}
+
+fn taken(certifier: &Certifier) -> Certificate {
+    let mut got = None;
+    wait("a certificate", || {
+        got = certifier.take();
+        got.is_some()
+    });
+    got.unwrap()
+}
+
+fn signing_requests(services: &Services) -> Vec<String> {
+    services
+        .stub
+        .requests("POST /v1/agent/certificates")
+        .iter()
+        .map(|r| {
+            let body: Value = serde_json::from_slice(&r.body).unwrap();
+            assert_eq!(body.as_object().unwrap().len(), 1);
+            body["certificate_signing_request"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect()
+}
+
+#[test]
+fn a_certificate_is_asked_for_at_once_and_again_from_renew_after_on_with_a_new_key() {
+    let services = services();
+    services.stub.script.lock().unwrap().renew_after = Some("2001-01-01T00:00:00Z");
+    let log = Arc::default();
+    let certifier = certifier(&services, &log);
+    let first = taken(&certifier);
+    assert_eq!(first.expires_at(), VALID_UNTIL);
+    // Not asked for again while the first is being put in place.
+    thread::sleep(Duration::from_millis(600));
+    assert_eq!(signing_requests(&services).len(), 1);
+
+    certifier.accepted(first.renew_after());
+    let second = taken(&certifier);
+    assert_ne!(first.leaf(), second.leaf());
+    let requests = signing_requests(&services);
+    assert_eq!(requests.len(), 2);
+    assert_ne!(requests[0], requests[1]);
+    // The key stays here.
+    assert!(requests.iter().all(|r| !r.contains("PRIVATE")));
+
+    // Before renew_after, none is asked for.
+    certifier.accepted(Certificate::renew_after(&second) + Duration::from_secs(u32::MAX.into()));
+    thread::sleep(Duration::from_millis(900));
+    assert_eq!(signing_requests(&services).len(), 2);
+
+    // One that does not work is replaced.
+    certifier.rejected();
+    taken(&certifier);
+    assert_eq!(log.lock().unwrap().len(), 0);
+}
+
+#[test]
+fn a_certificate_that_cannot_be_had_is_tried_again_and_logged_once() {
+    let services = services();
+    let other = Authority::default();
+    let not_for_the_key = other.answer_for_another_key(VALID_UNTIL);
+    {
+        let mut script = services.stub.script.lock().unwrap();
+        // A service that does not serve certificates yet.
+        script
+            .certificates
+            .extend(std::iter::repeat_n(reply(404, ""), 3));
+        script
+            .certificates
+            .push_back(reply(400, refusal_body("invalid_request")));
+        script.certificates.push_back(reply(200, "<html>"));
+        script.certificates.push_back(reply(200, not_for_the_key));
+        let mut limited = reply(429, refusal_body("too_many_certificates"));
+        limited.headers = "Retry-After: 1\r\n";
+        script.certificates.push_back(limited);
+    }
+    let log: Arc<Mutex<Vec<String>>> = Arc::default();
+    let certifier = certifier(&services, &log);
+    taken(&certifier);
+
+    let requests = services.stub.requests("POST /v1/agent/certificates");
+    assert_eq!(requests.len(), 8);
+    assert!(requests[7].at - requests[6].at >= Duration::from_secs(1));
+    let log = log.lock().unwrap().join("\n");
+    assert_eq!(log.matches("404").count(), 1, "{log}");
+    for said in [
+        "400 invalid_request",
+        "cannot be read",
+        "not for its key",
+        "429",
+    ] {
+        let said = if said == "429" {
+            "too many requests"
+        } else {
+            said
+        };
+        assert!(log.contains(said), "{said}: {log}");
+    }
+    assert!(!log.contains("secret") && !log.contains("PRIVATE"), "{log}");
+}
+
+/// A server that speaks as much of PostgreSQL's protocol as a probe.
+fn postgres(answer: u8, config: Option<Arc<rustls::ServerConfig>>) -> std::net::SocketAddr {
+    let port = listen(move |mut stream| {
+        let mut request = [0; 8];
+        stream.read_exact(&mut request).unwrap();
+        assert_eq!(request, [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f]);
+        stream.write_all(&[answer]).unwrap();
+        if let Some(config) = &config {
+            let connection = rustls::ServerConnection::new(config.clone()).unwrap();
+            let mut tls = rustls::StreamOwned::new(connection, stream);
+            let _ = tls.read_to_end(&mut Vec::new());
+        }
+    });
+    std::net::SocketAddr::from(([127, 0, 0, 1], port))
+}
+
+#[test]
+fn a_probe_tells_which_certificate_is_served() {
+    let signed = rcgen::generate_simple_self_signed(vec!["db.example".into()]).unwrap();
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(signed.signing_key.serialize_der()));
+    let config =
+        rustls::ServerConfig::builder_with_provider(Arc::new(rustls_graviola::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![signed.cert.der().clone()], key)
+            .unwrap();
+    let ask = |address| probe(address, Duration::from_secs(5));
+    assert_eq!(
+        ask(postgres(b'S', Some(Arc::new(config)))),
+        Served::Certificate(signed.cert.der().to_vec())
+    );
+    assert_eq!(ask(postgres(b'N', None)), Served::NoTls);
+    assert_eq!(ask(postgres(b'E', None)), Served::Unknown);
+    let gone = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    assert_eq!(ask(gone), Served::Unknown);
 }

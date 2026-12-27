@@ -1,11 +1,17 @@
 # A stand-in for the metadata service (http :8080) and the database service
 # (https :8443) next to the agent's container, for tests/engine.rs.
 # Answers the desired state from /stub/desired.json, 404 without the file, and
-# prints each report.
+# prints each report. It prints each certificate request too, and answers the nth
+# (from 0) from /stub/certificate-n.json, 404 when the file does not come.
 import http.server
+import itertools
+import os
 import ssl
 import sys
 import threading
+import time
+
+certificate_requests = itertools.count()
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -29,8 +35,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path == "/v1/agent/certificates":
+            return self.certificate(body)
         print("report " + body.decode(), flush=True)
         self.answer(204)
+
+    def certificate(self, body):
+        answer = "/stub/certificate-%d.json" % next(certificate_requests)
+        print("csr " + body.decode(), flush=True)
+        # Less than the agent waits for an answer.
+        for _ in range(80):
+            if os.path.exists(answer):
+                with open(answer, "rb") as f:
+                    return self.answer(200, f.read())
+            time.sleep(0.1)
+        self.answer(404)
 
     def log_message(self, *args):
         pass

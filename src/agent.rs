@@ -1,6 +1,10 @@
 //! The agent as the container's process 1: starts the engine, keeps it
 //! running, and stops it on `SIGTERM`. With a database service configured, the
-//! customer's parameters are what that service says.
+//! customer's parameters and the administrator's password are what that service
+//! says, and the certificate the engine serves is one it signed.
+
+mod admin;
+mod certificate;
 
 use crate::config::Config;
 use crate::engine::{ApplyOutcome, Engine, Parameters, RunState};
@@ -17,6 +21,9 @@ use crate::walg;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
+
+use admin::AdminPassword;
+use certificate::ServedCertificate;
 
 /// How long one request to the database service may take.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -90,7 +97,11 @@ fn run_engine(
     let started = (|| -> Result<()> {
         engine.initialize()?;
         match service {
-            Some(service) => service.apply(engine),
+            Some(service) => {
+                service.apply(engine);
+                // A certificate that is there already is served from the start on.
+                service.certificate.apply(engine, &service.handle);
+            }
             None => match engine.apply_parameters(&config.parameter_texts()) {
                 Ok(_) => {}
                 // As at a reload: a refused change leaves the parameters as they were.
@@ -109,7 +120,10 @@ fn run_engine(
             }
         }
         engine.start()?;
-        if let Some((_, hash)) = &admin {
+        // The service's password, once it has named one, is the only one.
+        if let Some((_, hash)) = &admin
+            && !service.as_ref().is_some_and(|s| s.admin.is_managed())
+        {
             log::step("admin");
             engine.set_admin_hash(hash)?;
         }
@@ -131,7 +145,8 @@ fn run_engine(
             return finish(engine);
         }
         if signals.take_reload() {
-            match reload(settings, engine, service.is_none(), &last_admin) {
+            let managed = service.as_ref().is_some_and(|s| s.admin.is_managed());
+            match reload(settings, engine, service.is_none(), managed, &last_admin) {
                 Ok(a) => last_admin = a,
                 Err(e) => log::info(&format!(
                     "reading the configuration again failed, the engine keeps what it has: {e}"
@@ -140,6 +155,8 @@ fn run_engine(
         }
         if let Some(service) = service {
             service.apply(engine);
+            service.admin.apply(engine, &service.handle);
+            service.certificate.apply(engine, &service.handle);
         }
         if !engine.is_child_alive()? {
             return Err(Error::Engine(
@@ -160,6 +177,8 @@ fn finish(engine: &mut PostgresEngine) -> Result<i32> {
 /// The database service's side of the running agent.
 struct Service {
     handle: Handle,
+    admin: AdminPassword,
+    certificate: ServedCertificate,
     engine: String,
     major: String,
     seen: u64,
@@ -180,6 +199,11 @@ impl Service {
             engine: select_engine(settings, config, Arc::default())?,
             version: None,
         };
+        let certificate = ServedCertificate::start(
+            Client::new(service, REQUEST_TIMEOUT)?,
+            source.engine.stored_certificate(),
+        );
+        let admin = AdminPassword::new(source.engine.has_service_admin());
         let handle = service::spawn(
             client,
             Box::new(source),
@@ -190,6 +214,8 @@ impl Service {
         );
         Ok(Some(Self {
             handle,
+            admin,
+            certificate,
             engine: settings.engine.clone(),
             major: settings.major.to_string(),
             seen: 0,
@@ -229,6 +255,7 @@ impl Service {
         if !self.is_for_this_image(&desired) {
             return;
         }
+        self.admin.desire(desired.admin.as_ref());
         let parameters = desired.parameter_texts();
         if self.refused.as_ref() == Some(&parameters) {
             return;
@@ -295,6 +322,8 @@ fn reload(
     engine: &mut PostgresEngine,
     // Without a database service, the parameters are the file's.
     file_parameters: bool,
+    // The password is the database service's: the file's is not read.
+    managed_admin: bool,
     last: &Option<(String, ScramVerifier)>,
 ) -> Result<Option<(String, ScramVerifier)>> {
     let config = Config::load(&settings.config_path)?;
@@ -312,6 +341,7 @@ fn reload(
     // Whatever became of the parameters: a new password does not wait for them.
     let admin = config.admin_hash()?;
     if let Some((user, hash)) = &admin
+        && !managed_admin
         && last != &admin
     {
         engine.set_admin_user(user);

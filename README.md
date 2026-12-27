@@ -17,7 +17,7 @@ it runs next to customers' data: anyone can read what it does.
 
 The agent is built in parts. This is the first: the `Engine` interface, its PostgreSQL
 implementation (`initialize`, `start`, `stop`, `apply_parameters`, `set_admin_hash`,
-`status`), and the images for PostgreSQL 18 and 19. The other methods of the interface
+`status`, `set_certificate`, `serves_certificate`), and the images for PostgreSQL 18 and 19. The other methods of the interface
 are declared and answer "not implemented yet". The agent's client of the database
 service is there too; without a service configured, a configuration file and a few
 commands drive it.
@@ -48,6 +48,10 @@ commands drive it.
   no superuser; it can create [the images' extensions](#extensions). The `postgres` superuser is reachable only over the container's local
   socket (`/run/postgresql`), by the agent's OS user; `pg_hba.conf` rejects it over the
   network.
+- **Takes no network connection without TLS.** `pg_hba.conf` has only `hostssl` lines
+  that let anyone in, TLS is 1.2 or later, and clients log in with a password
+  (SCRAM-SHA-256). No setting, parameter or configuration of the agent changes that; see
+  [TLS](#tls). The agent's own sessions use the local socket.
 - **Takes the admin password only as a hash.** A SCRAM-SHA-256 verifier
   (`SCRAM-SHA-256$4096:<salt>$<StoredKey>:<ServerKey>`). Anything else is refused. The
   hash is never logged: nothing the agent's own sessions do is written to the server's
@@ -151,7 +155,8 @@ CA certificates, no redirect followed, no proxy used), a thread of the agent:
   left. It is kept in memory only and never logged.
 - **reads the desired state** (`GET /v1/agent/desiredState`) and **reports**
   (`POST /v1/agent/reports`) every 15 seconds, and reports at once (at most every two
-  seconds) when the engine's state or health changes, and once more when the agent stops.
+  seconds) when the engine's state or health, the administrator's password or the
+  certificate changes, and once more when the agent stops.
   After a failure it backs off from 1 second to 60, with jitter, and waits as long as
   `Retry-After` asks. A report the service refuses as invalid or too large is logged and
   not sent again unchanged.
@@ -170,12 +175,48 @@ What the agent does with it:
   engine. A desired state for another major version changes nothing; one for another
   engine changes nothing and gets no report.
 - `health` is `healthy`, `degraded` (running, but not as desired, or the agent cannot ask
-  it) or `unavailable` (not running).
-- The administrator's password and the backup location are not in the desired state yet:
-  they still come from the configuration file, when it has them.
+  it; also while it serves no valid certificate, or has not set the administrator's
+  password the service names) or `unavailable` (not running).
+- The desired `admin` (user, `password_version`, SCRAM-SHA-256 verifier) is the
+  administrator's password. Only the version says whether it changed. A verifier is set
+  once the engine takes writes, also over a password changed with SQL or restored from a
+  backup; open connections stay. The agent then reports the version as
+  `admin_password_version` and names it in the query of its next reads, so that the
+  service leaves the verifier out. The verifier is kept in memory until the engine has
+  it, and is in no log, report or statistics view. Once the service's password has been
+  set, the configuration file's is not set again, also at a start that cannot reach the
+  service (`/var/lib/postgresql/admin-from-service` records it).
+- The backup location is not in the desired state yet: it still comes from the
+  configuration file, as the administrator's password does while the desired state has no
+  `admin`.
 
 PostgreSQL's own log, which shares the container's output, names a parameter's new value
 when it reloads (`parameter "work_mem" changed to "8MB"`). The agent's lines do not.
+
+### TLS
+
+The engine serves a certificate the service signed (`POST /v1/agent/certificates`):
+
+- **The key is made on the instance and never leaves it:** ECDSA P-256. The service gets a
+  signing request with an empty subject, and sets the name and the lifetime itself.
+- **Kept** with the chain and the service's `renew_after` and `expires_at` in one file,
+  `/var/lib/postgresql/tls/server.pem`, readable by the engine's user alone, outside the
+  data directory: a restart serves it at once, also while the service cannot be reached,
+  and no backup holds the key.
+- **Asked for** as soon as the agent has no usable one, and from `renew_after` on with a
+  new key, with a backoff of its own: a certificate that cannot be had holds up neither
+  reads nor reports.
+- **Loaded without a restart.** A handshake with the engine shows that it serves the new
+  one, and only then is its expiry reported. When the engine does not take it, the one
+  before is put back. An engine that does not start with the stored one starts without
+  TLS, so without network connections, and another is asked for.
+- **Before the first certificate** the engine runs and refuses every network connection:
+  the agent never makes a certificate of its own. After one expired, the engine still
+  serves it, so clients that verify it refuse it.
+
+A client verifies the server with `sslmode=verify-full` against the service's authorities.
+Without a database service, no certificate is asked for: network connections work only
+with one already in that file.
 
 The agent's TLS is [rustls](https://github.com/rustls/rustls) with
 [graviola](https://github.com/ctz/graviola): no C compiler is needed, and the build stays
@@ -187,11 +228,13 @@ reproducible. It needs an `x86_64` CPU with AES, AVX2, ADX and BMI2 (most since 
 - **Files:** the volume at `/var/lib/postgresql` (the only place it writes data), the
   socket directory `/run/postgresql`, its configuration file, and the engine's programs.
   It changes the ownership of those two directories, never of what the volume holds.
+  The certificate and its key are in `tls/` on the volume.
 - **Privileges:** it starts as root, because the mount point of a new volume belongs to
   root, creates the two directories, and then becomes the `postgres` user (uid 999) for
   good: the engine and everything the agent does afterwards are unprivileged.
 - **Network:** the engine listens on port 5432 of the host network; the agent talks to it
-  over the local socket only. Outgoing: the database service and the metadata service,
+  over the local socket, and makes a TLS handshake with it over `127.0.0.1` to see which
+  certificate it serves. Outgoing: the database service and the metadata service,
   when configured, and WAL-G's connections to the configured backup location.
 - **Processes:** the engine and its tools (`initdb`, `psql`, `pg_isready`, `pg_ctl`,
   `postgres -C`), and `wal-g`.
@@ -353,7 +396,8 @@ ORIGIN_DB_TEST_IMAGE=origin-database-agent-postgresql:18 \
   cargo test --test engine --test image -- --ignored --test-threads=2
 ```
 
-The engine tests cover a kill at every step of the first initialization (and in the
+The engine tests cover TLS (none without it, the certificate, its renewal and one the
+engine cannot load), the service's password, a kill at every step of the first initialization (and in the
 middle of `initdb` and of the start), a stop with an open idle connection (well within
 30 seconds, with no recovery at the next start), parameters (reload, restart, refusal),
 the admin's rights, and that no log line holds the password hash.

@@ -1,16 +1,16 @@
 //! The thread that reads the desired state and reports, every 15 seconds, and
-//! reports at once when the engine's state or health changes. After a failure
-//! it backs off from 1 second to 60, with jitter.
+//! reports at once when the engine's state or health, the administrator's
+//! password or the certificate changes. After a failure it backs off from 1 second to 60, with jitter.
 
 use super::api::{DesiredState, Health, Report};
 use super::client::{Client, Failure};
+use super::timings::Timings;
 use crate::engine::RunState;
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
+use crate::time;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// What a report says of a running engine besides its state.
 #[derive(Debug, Clone, Default)]
@@ -29,43 +29,45 @@ pub trait Source: Send {
     fn details(&mut self) -> Details;
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct Timings {
-    /// Between two rounds of reading and reporting.
-    pub interval: Duration,
-    /// How often the state is looked at.
-    pub tick: Duration,
-    pub backoff_first: Duration,
-    pub backoff_max: Duration,
-    /// Between two reports for a change: the service takes 30 requests a minute.
-    pub change_gap: Duration,
-}
-
-impl Default for Timings {
-    fn default() -> Self {
-        Self {
-            interval: Duration::from_secs(15),
-            tick: Duration::from_secs(1),
-            backoff_first: Duration::from_secs(1),
-            backoff_max: Duration::from_secs(60),
-            change_gap: Duration::from_secs(2),
-        }
-    }
-}
-
 #[derive(Default)]
 struct Shared {
     /// The last desired state read, and how many have been read.
     desired: Mutex<(u64, Option<Arc<DesiredState>>)>,
     /// The engine is not as desired.
     degraded: AtomicBool,
+    /// The version of the administrator's password set since the agent started.
+    admin_version: Mutex<Option<String>>,
+    /// The expiry of the certificate the engine serves, as the service wrote it.
+    certificate: Mutex<Option<String>>,
     finish: AtomicBool,
     finished: AtomicBool,
 }
 
 impl Shared {
     fn desired(&self) -> MutexGuard<'_, (u64, Option<Arc<DesiredState>>)> {
-        self.desired.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.desired)
+    }
+
+    fn admin_version(&self) -> Option<String> {
+        lock(&self.admin_version).clone()
+    }
+
+    fn certificate(&self) -> Option<String> {
+        lock(&self.certificate).clone()
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Drops the verifier of a password that is set: it is not kept longer than it
+/// is needed.
+fn forget_verifier(desired: &mut DesiredState, set: Option<&str>) {
+    if let Some(admin) = &mut desired.admin
+        && Some(admin.password_version.as_str()) == set
+    {
+        admin.password_verifier = None;
     }
 }
 
@@ -88,6 +90,19 @@ impl Handle {
     /// Whether the engine is as desired, for the reports' health.
     pub fn set_degraded(&self, degraded: bool) {
         self.shared.degraded.store(degraded, Ordering::SeqCst);
+    }
+
+    /// The engine has committed the password of this version.
+    pub fn set_admin_password_version(&self, version: &str) {
+        *lock(&self.shared.admin_version) = Some(version.to_owned());
+        if let Some(desired) = &mut self.shared.desired().1 {
+            forget_verifier(Arc::make_mut(desired), Some(version));
+        }
+    }
+
+    /// The engine serves a certificate that expires at `expires_at`, or none.
+    pub fn set_certificate(&self, expires_at: Option<&str>) {
+        *lock(&self.shared.certificate) = expires_at.map(str::to_owned);
     }
 
     /// Reports the engine's last state and ends the thread, waiting at most `limit`.
@@ -122,12 +137,16 @@ pub fn spawn(
         log,
         shared: shared.clone(),
         other_engine: false,
+        wanted_admin: None,
         refused: None,
         attempted: None,
     };
     thread::spawn(move || reporter.run());
     Handle { shared }
 }
+
+/// The state, the health, the password's version and the certificate's expiry.
+type Seen = (RunState, Health, Option<String>, Option<String>);
 
 struct Reporter {
     client: Client,
@@ -139,10 +158,12 @@ struct Reporter {
     shared: Arc<Shared>,
     /// The desired state is another engine's.
     other_engine: bool,
+    /// The version of the administrator's password the service names.
+    wanted_admin: Option<String>,
     /// A report the service refused: not sent again unchanged.
     refused: Option<Report>,
-    /// The state and health last reported, or tried to.
-    attempted: Option<(RunState, Health)>,
+    /// What of the last report, sent or tried, makes a change worth another.
+    attempted: Option<Seen>,
 }
 
 impl Reporter {
@@ -154,7 +175,7 @@ impl Reporter {
         while !self.shared.finish.load(Ordering::SeqCst) {
             let state = self.state();
             let now = Instant::now();
-            let changed = self.attempted != Some((state, self.health(state)));
+            let changed = self.attempted != Some(self.seen(state));
             let poll = now >= due;
             if now >= hold && (poll || (changed && now >= reported + self.timings.change_gap)) {
                 reported = now;
@@ -172,8 +193,8 @@ impl Reporter {
                         failures = failures.saturating_add(1);
                         let wait = match failure {
                             Failure::TooManyRequests(wait) => wait,
-                            Failure::Unavailable(wait) => wait + self.backoff(failures),
-                            _ => self.backoff(failures),
+                            Failure::Unavailable(wait) => wait + self.timings.backoff(failures),
+                            _ => self.timings.backoff(failures),
                         };
                         (self.log)(&format!("the database service: {failure}"));
                         hold = Instant::now() + wait;
@@ -208,23 +229,36 @@ impl Reporter {
         }
     }
 
-    fn health(&self, state: RunState) -> Health {
-        Report::new(
-            self.engine.1,
+    /// Whether the engine is not as desired: parameters it refused, a password
+    /// that is not set, or no certificate that is valid.
+    fn degraded(&self) -> bool {
+        let password_waits =
+            self.wanted_admin.is_some() && self.wanted_admin != self.shared.admin_version();
+        let certified = self
+            .shared
+            .certificate()
+            .and_then(|at| time::parse_utc(&at))
+            .is_some_and(|at| at > SystemTime::now());
+        self.shared.degraded.load(Ordering::SeqCst) || password_waits || !certified
+    }
+
+    fn seen(&self, state: RunState) -> Seen {
+        let health = Report::new(self.engine.1, state, self.degraded(), None, Vec::new()).health;
+        (
             state,
-            self.shared.degraded.load(Ordering::SeqCst),
-            None,
-            Vec::new(),
+            health,
+            self.shared.admin_version(),
+            self.shared.certificate(),
         )
-        .health
     }
 
     /// Reads the desired state, when `poll`, and reports.
     fn round(&mut self, state: RunState, poll: bool) -> Result<(), Failure> {
         let mut failed = None;
         if poll {
-            match self.client.desired_state() {
-                Ok(desired) => {
+            let set = self.shared.admin_version();
+            match self.client.desired_state(set.as_deref()) {
+                Ok(mut desired) => {
                     let other = desired.engine != self.engine.0;
                     if other && !self.other_engine {
                         (self.log)(
@@ -232,6 +266,8 @@ impl Reporter {
                         );
                     }
                     self.other_engine = other;
+                    self.wanted_admin = desired.admin.as_ref().map(|a| a.password_version.clone());
+                    forget_verifier(&mut desired, set.as_deref());
                     let mut slot = self.shared.desired();
                     *slot = (slot.0 + 1, Some(Arc::new(desired)));
                 }
@@ -251,14 +287,20 @@ impl Reporter {
         } else {
             Details::default()
         };
-        let report = Report::new(
+        let mut report = Report::new(
             self.engine.1,
             state,
-            details.failed || self.shared.degraded.load(Ordering::SeqCst),
+            details.failed || self.degraded(),
             details.version.as_deref(),
             details.pending_restart,
         );
-        self.attempted = Some((state, self.health(state)));
+        self.attempted = Some(self.seen(state));
+        report.admin_password_version = self.shared.admin_version();
+        // An engine that accepts no connections serves none.
+        report.certificate_expires_at = self
+            .shared
+            .certificate()
+            .filter(|_| state == RunState::Running);
         if self.refused.as_ref() == Some(&report) {
             return Ok(());
         }
@@ -271,18 +313,5 @@ impl Reporter {
             Err(e) => return Err(e),
         }
         Ok(())
-    }
-
-    /// Doubles from the first to the longest wait; of it, at least half, and a
-    /// random share of the rest.
-    fn backoff(&self, failures: u32) -> Duration {
-        let full = self
-            .timings
-            .backoff_first
-            .saturating_mul(1 << failures.saturating_sub(1).min(16))
-            .min(self.timings.backoff_max);
-        // The standard library's per-instance hashing keys: random enough for jitter.
-        let random = RandomState::new().build_hasher().finish() % 1000;
-        full / 2 + full / 2 * random as u32 / 1000
     }
 }
