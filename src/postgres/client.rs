@@ -101,6 +101,8 @@ impl Client {
                 "-c pg_stat_statements.track=none",
                 // The customer's settings must not stop the agent's own work.
                 "-c default_transaction_read_only=off",
+                // The backslash keeps the value's space in one option.
+                "-c default_transaction_isolation=read\\ committed",
                 "-c statement_timeout=0",
                 "-c lock_timeout=0",
                 "-c transaction_timeout=0",
