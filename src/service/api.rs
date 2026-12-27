@@ -1,4 +1,4 @@
-//! What the service's two requests carry. Fields it adds later are ignored.
+//! What the service's requests carry. Fields it adds later are ignored.
 
 use crate::config::ParamValue;
 use crate::engine::{Parameters, RunState};
@@ -13,6 +13,27 @@ pub struct DesiredState {
     pub engine_version: String,
     /// The whole set the customer chose.
     pub parameters: BTreeMap<String, ParamValue>,
+    /// The administrator the customer logs in as, once the database has one.
+    pub admin: Option<DesiredAdmin>,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct DesiredAdmin {
+    pub user: String,
+    /// Names the password. Only it says whether the password changed.
+    pub password_version: String,
+    /// Left out when the agent has it already, or when the service cannot read it.
+    pub password_verifier: Option<String>,
+}
+
+// Not derived: the verifier is not printed.
+impl std::fmt::Debug for DesiredAdmin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DesiredAdmin")
+            .field("user", &self.user)
+            .field("password_version", &self.password_version)
+            .finish_non_exhaustive()
+    }
 }
 
 impl DesiredState {
@@ -31,6 +52,7 @@ impl std::fmt::Debug for DesiredState {
             .field("engine", &self.engine)
             .field("engine_version", &self.engine_version)
             .field("parameters", &self.parameters.keys().collect::<Vec<_>>())
+            .field("admin", &self.admin)
             .finish()
     }
 }
@@ -45,6 +67,21 @@ pub enum Health {
     Unavailable,
 }
 
+/// The body of `POST /v1/agent/certificates`.
+#[derive(Serialize)]
+pub struct SigningRequest<'a> {
+    pub certificate_signing_request: &'a str,
+}
+
+/// Its answer.
+#[derive(Deserialize)]
+pub struct Issued {
+    /// The server's certificate, then each intermediate.
+    pub certificate_chain: String,
+    pub renew_after: String,
+    pub expires_at: String,
+}
+
 /// `POST /v1/agent/reports`. It holds no value of a parameter and no text of
 /// the engine's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -55,6 +92,12 @@ pub struct Report {
     pub engine_minor_version: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pending_restart: Vec<String>,
+    /// The version of the administrator's password set since the agent started.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admin_password_version: Option<String>,
+    /// When the certificate the engine serves expires.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub certificate_expires_at: Option<String>,
 }
 
 impl Report {
@@ -85,6 +128,8 @@ impl Report {
                 })
                 .take(200)
                 .collect(),
+            admin_password_version: None,
+            certificate_expires_at: None,
         }
     }
 }

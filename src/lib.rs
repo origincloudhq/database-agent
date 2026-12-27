@@ -2,7 +2,9 @@
 //! inside its container. See the README.
 
 pub mod agent;
+pub mod certificate;
 pub mod config;
+pub mod crypto;
 pub mod engine;
 pub mod error;
 pub mod instance;
@@ -14,4 +16,5 @@ pub mod scram;
 pub mod service;
 pub mod settings;
 pub mod signals;
+pub mod time;
 pub mod walg;

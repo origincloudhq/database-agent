@@ -16,7 +16,9 @@ mod client;
 mod defaults;
 mod files;
 mod params;
+mod tls;
 
+use crate::certificate::Certificate;
 use crate::engine::{ApplyOutcome, Engine, Parameters, Role, RunState, Status};
 use crate::error::{Error, Result};
 use crate::instance::Instance;
@@ -158,6 +160,24 @@ impl PostgresEngine {
             Some(Err(e)) if e.raw_os_error() == Some(libc::ECHILD) => Ok(false),
             Some(Err(e)) => Err(Error::io("wait for postgres")(e)),
         }
+    }
+
+    fn service_admin_path(&self) -> PathBuf {
+        self.settings.data_root.join("admin-from-service")
+    }
+
+    /// Whether the database service's password has been set on this volume.
+    pub fn has_service_admin(&self) -> bool {
+        self.service_admin_path().exists()
+    }
+
+    /// From now on the configuration file's password is not the one to set,
+    /// also at a start that cannot reach the service. Holds no verifier.
+    pub fn record_service_admin(&self) -> Result<()> {
+        files::write_atomic(
+            &self.service_admin_path(),
+            "The administrator's password is the database service's.\n",
+        )
     }
 
     /// Whether the volume holds a cluster of this image's version.
@@ -312,6 +332,8 @@ impl PostgresEngine {
              # Where supautils installs the extensions (images/supautils/).\n\
              search_path = '\"$user\", public, {EXTENSIONS_SCHEMA}'\n\
              password_encryption = 'scram-sha-256'\n\
+             # Network connections use TLS (pg_hba.conf); conf.d/30-tls.conf turns it on.\n\
+             ssl_min_protocol_version = 'TLSv1.2'\n\
              logging_collector = off\n\
              log_destination = 'stderr'\n\
              log_line_prefix = '%m [%p] %q%u@%d '\n\
@@ -335,13 +357,16 @@ impl PostgresEngine {
         let main = self.main_configuration("include_dir = 'conf.d'");
         files::write_atomic(&data.join("postgresql.conf"), &main)?;
 
-        // The superuser: the local socket only. Everyone else: a password.
+        // The superuser: the local socket only. Everyone else: TLS and a
+        // password. Without TLS no one comes in over the network.
         let hba = "# Written by origin-database-agent at every start.\n\
-                   local all postgres peer\n\
-                   host  all postgres 0.0.0.0/0 reject\n\
-                   host  all postgres ::/0      reject\n\
-                   host  all all      0.0.0.0/0 scram-sha-256\n\
-                   host  all all      ::/0      scram-sha-256\n";
+                   local     all postgres peer\n\
+                   hostssl   all postgres 0.0.0.0/0 reject\n\
+                   hostssl   all postgres ::/0      reject\n\
+                   hostssl   all all      0.0.0.0/0 scram-sha-256\n\
+                   hostssl   all all      ::/0      scram-sha-256\n\
+                   hostnossl all all      0.0.0.0/0 reject\n\
+                   hostnossl all all      ::/0      reject\n";
         files::write_atomic(&data.join("pg_hba.conf"), hba)?;
         files::write_atomic(&data.join("pg_ident.conf"), "# Not used.\n")?;
 
@@ -352,6 +377,7 @@ impl PostgresEngine {
             text.push_str(&format!("{name} = {}\n", params::quote(&value)));
         }
         files::write_atomic(&conf_d.join("10-defaults.conf"), &text)?;
+        self.write_tls_configuration(self.stored_certificate().is_some())?;
 
         self.write_user_parameters()
     }
@@ -537,6 +563,33 @@ impl PostgresEngine {
         )))
     }
 
+    /// Starts the postmaster and returns when it accepts connections.
+    fn start_postgres(&mut self) -> Result<()> {
+        let mut cmd = self.client().command("postgres");
+        cmd.arg("-D").arg(self.data_dir()).stdin(Stdio::null());
+        self.child = Some(cmd.spawn().map_err(Error::io("start postgres"))?);
+
+        self.step("ready")?;
+        loop {
+            if let Some(st) = self
+                .child
+                .as_mut()
+                .and_then(|c| c.try_wait().ok().flatten())
+            {
+                self.child = None;
+                return Err(Error::Engine(format!(
+                    "postgres exited while starting: {st}"
+                )));
+            }
+            match self.client().ready() {
+                Readiness::Ready => break,
+                _ if self.interrupt.load(Ordering::SeqCst) => return Err(Error::Interrupted),
+                _ => thread::sleep(Duration::from_millis(100)),
+            }
+        }
+        Ok(())
+    }
+
     fn wait_exit(child: &mut Child, limit: Duration) -> Result<Option<std::process::ExitStatus>> {
         let deadline = Instant::now() + limit;
         loop {
@@ -597,27 +650,11 @@ impl Engine for PostgresEngine {
             return Ok(());
         }
         self.step("start")?;
-        let mut cmd = self.client().command("postgres");
-        cmd.arg("-D").arg(self.data_dir()).stdin(Stdio::null());
-        self.child = Some(cmd.spawn().map_err(Error::io("start postgres"))?);
-
-        self.step("ready")?;
-        loop {
-            if let Some(st) = self
-                .child
-                .as_mut()
-                .and_then(|c| c.try_wait().ok().flatten())
-            {
-                self.child = None;
-                return Err(Error::Engine(format!(
-                    "postgres exited while starting: {st}"
-                )));
+        if let Err(e) = self.start_postgres() {
+            if matches!(e, Error::Interrupted) || self.is_child_alive()? {
+                return Err(e);
             }
-            match self.client().ready() {
-                Readiness::Ready => break,
-                _ if self.interrupt.load(Ordering::SeqCst) => return Err(Error::Interrupted),
-                _ => thread::sleep(Duration::from_millis(100)),
-            }
+            self.start_without_certificate(e)?;
         }
         self.step("extensions")?;
         self.ensure_extensions()
@@ -748,6 +785,14 @@ impl Engine for PostgresEngine {
         self.client()
             .exec_in("postgres", &password, true, SQL_TIMEOUT)?;
         Ok(())
+    }
+
+    fn set_certificate(&mut self, certificate: &Certificate) -> Result<bool> {
+        self.replace_certificate(certificate)
+    }
+
+    fn serves_certificate(&mut self, certificate: &Certificate) -> Option<bool> {
+        self.serves(certificate)
     }
 
     fn status(&mut self) -> Result<Status> {

@@ -9,6 +9,11 @@
 //! volumes in a directory of the host (a tmpfs one is fast) instead of Docker volumes.
 #![allow(dead_code)]
 
+#[path = "../authority/mod.rs"]
+pub mod authority;
+
+use authority::Authority;
+use origin_database_agent::certificate::Certificate;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -135,6 +140,28 @@ impl Volume {
     fn mount(&self) -> String {
         format!("{}:/var/lib/postgresql", self.spec)
     }
+
+    /// Where the agent keeps it, as the agent leaves it.
+    fn put_certificate(&self, text: &str) {
+        let out = docker_stdin(
+            &[
+                "run",
+                "--rm",
+                "-i",
+                "--user",
+                "0",
+                "--entrypoint",
+                "sh",
+                "-v",
+                &self.mount(),
+                &image(),
+                "-c",
+                "cd /var/lib/postgresql && mkdir -m 700 tls && umask 077 && cat > tls/server.pem && chown -R 999:999 tls",
+            ],
+            Some(text),
+        );
+        assert!(out.ok, "the certificate was not put: {}", out.stderr);
+    }
 }
 
 impl Drop for Volume {
@@ -182,17 +209,26 @@ pub struct Options<'a> {
 
 impl Container {
     /// Starts a container of the image: the agent is process 1, `/dev/shm` is 64 MiB as on the container OS.
+    /// The volume holds a certificate: without one, no one comes in over the network.
     pub fn run(opts: &Options) -> Container {
-        Container::run_with(opts, &[])
+        Container::launch(opts, &[], Some(&self_signed()))
     }
 
-    /// As `run`, with `extra` arguments of `docker run`.
+    /// As `run`, with `extra` arguments of `docker run` and an empty volume.
     pub fn run_with(opts: &Options, extra: &[String]) -> Container {
+        Container::launch(opts, extra, None)
+    }
+
+    /// With `certificate` as the file of the certificate on the volume.
+    pub fn launch(opts: &Options, extra: &[String], certificate: Option<&str>) -> Container {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         let name = format!("odb-test-{}-{n}", std::process::id());
         let config_file = std::env::temp_dir().join(format!("{name}.json"));
         std::fs::write(&config_file, opts.config).unwrap();
         let volume = Volume::new(&format!("{name}-data"));
+        if let Some(certificate) = certificate {
+            volume.put_certificate(certificate);
+        }
 
         let mut args: Vec<String> = [
             "run",
@@ -488,6 +524,26 @@ impl Drop for Container {
     }
 }
 
+/// A certificate file as the agent writes it, of an authority of its own.
+pub fn self_signed() -> String {
+    let signed = rcgen::generate_simple_self_signed(vec![authority::NAME.into()]).unwrap();
+    certificate_file(&signed.signing_key.serialize_pem(), &signed.cert.pem())
+}
+
+pub fn certificate_file(key: &str, chain: &str) -> String {
+    Certificate::new(key, chain, VALID_UNTIL, VALID_UNTIL)
+        .unwrap()
+        .text()
+        .to_owned()
+}
+
+/// Far enough for every test.
+pub const VALID_UNTIL: &str = "2099-01-01T00:00:00Z";
+
+/// PEM that says it is a certificate and is none: the engine cannot load a chain with it.
+pub const NO_CERTIFICATE: &str =
+    "-----BEGIN CERTIFICATE-----\nanVuaw==\n-----END CERTIFICATE-----\n";
+
 pub fn config_with(hash: &str, parameters: &str) -> String {
     format!(r#"{{"admin":{{"password_hash":"{hash}"}},"parameters":{parameters}}}"#)
 }
@@ -578,6 +634,38 @@ impl Stub {
             );
             std::thread::sleep(Duration::from_millis(250));
         }
+    }
+
+    /// The bodies of the certificate requests so far.
+    pub fn signing_requests(&self) -> Vec<String> {
+        docker(&["logs", &self.name])
+            .stdout
+            .lines()
+            .filter_map(|l| l.strip_prefix("csr ").map(str::to_owned))
+            .collect()
+    }
+
+    /// Waits for the certificate request after the first `skip`, and answers it
+    /// with what `answer` makes of its body.
+    pub fn certify(&self, skip: usize, answer: impl Fn(&[u8]) -> String) {
+        let deadline = Instant::now() + Duration::from_secs(180);
+        let body = loop {
+            if let Some(body) = self.signing_requests().get(skip) {
+                break body.clone();
+            }
+            assert!(Instant::now() < deadline, "no certificate request {skip}");
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        let next = self.dir.join("certificate.next");
+        std::fs::write(&next, answer(body.as_bytes())).unwrap();
+        std::fs::rename(next, self.dir.join(format!("certificate-{skip}.json"))).unwrap();
+    }
+
+    /// Answers the request with a certificate of `authority` that is not renewed soon.
+    pub fn certify_by(&self, skip: usize, authority: &Authority) {
+        self.certify(skip, |body| {
+            authority.answer(body, VALID_UNTIL, VALID_UNTIL)
+        });
     }
 
     /// The service goes away.
