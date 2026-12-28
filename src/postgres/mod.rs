@@ -12,6 +12,7 @@
 //! the admin role, the extensions) is rewritten or checked on every start, so a
 //! kill at any point is made good by the next start.
 
+mod backup_push;
 mod client;
 mod defaults;
 mod logs;
@@ -22,7 +23,9 @@ mod tls;
 
 use crate::backup;
 use crate::certificate::Certificate;
-use crate::engine::{ApplyOutcome, Engine, Parameters, Role, RunState, Status};
+use crate::engine::{
+    ApplyOutcome, BaseBackup, Deadline, Engine, Parameters, Role, RunState, Status,
+};
 use crate::error::{Error, Result};
 use crate::files;
 use crate::instance::Instance;
@@ -30,6 +33,7 @@ use crate::log;
 use crate::measure::EngineReading;
 use crate::scram::ScramVerifier;
 use crate::settings::Settings;
+use crate::walg::{Failure, Store};
 pub use client::AGENT_DATABASE;
 use client::{Client, Readiness, quote_ident, quote_literal};
 use output::Output;
@@ -930,6 +934,14 @@ impl Engine for PostgresEngine {
 
     fn measure(&mut self, timeout: Duration) -> Result<EngineReading> {
         self.statistics(timeout)
+    }
+
+    fn backup(
+        &mut self,
+        store: &Store,
+        deadline: &mut Deadline,
+    ) -> std::result::Result<BaseBackup, Failure> {
+        self.base_backup(store, deadline)
     }
 
     fn status(&mut self) -> Result<Status> {
