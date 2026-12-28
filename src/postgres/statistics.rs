@@ -2,8 +2,9 @@
 //! which tells the platform's sessions from the customer's.
 
 use super::client::AGENT_DATABASE;
-use super::{PostgresEngine, SQL_TIMEOUT, files};
+use super::{PostgresEngine, SQL_TIMEOUT};
 use crate::error::{Error, Result};
+use crate::files;
 use crate::log;
 use crate::measure::{Counter, EngineReading, Sample};
 use std::fs;

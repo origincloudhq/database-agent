@@ -17,7 +17,9 @@ it runs next to customers' data: anyone can read what it does.
 
 The agent is built in parts. This is the first: the `Engine` interface, its PostgreSQL
 implementation (`initialize`, `start`, `stop`, `apply_parameters`, `set_admin_hash`,
-`status`, `set_certificate`, `serves_certificate`, `measure`), and the images for PostgreSQL 18 and 19. The other methods of the interface
+`status`, `set_certificate`, `serves_certificate`, `measure`), continuous archiving of the
+log, and the images for PostgreSQL 18 and 19. Base backups and restore are not there yet.
+The other methods of the interface
 are declared and answer "not implemented yet". The agent's client of the database
 service is there too; without a service configured, a configuration file and a few
 commands drive it.
@@ -79,7 +81,10 @@ commands drive it.
   Parameters are checked when they change. After a move to a smaller instance, one
   accepted before, such as a large `shared_buffers`, can keep the engine from starting
   until it is changed.
-- **Checks the backup location at the start.** With a `backup` in the configuration, it
+- **Archives the log** to the backup location the database service names
+  ([continuous archiving](#continuous-archiving)).
+- **Checks the backup location at the start.** With a `backup` in the configuration, and
+  none from the service yet, it
   uploads one small object with WAL-G (`origin-database-agent/start-up-check`) before the
   engine accepts writes. A failure is logged and the engine starts all the same. Every
   call of WAL-G is ended after 20 seconds (`ORIGIN_DB_WALG_TIMEOUT_SECS`).
@@ -186,9 +191,54 @@ What the agent does with it:
   it, and is in no log, report or statistics view. Once the service's password has been
   set, the configuration file's is not set again, also at a start that cannot reach the
   service (`/var/lib/postgresql/admin-from-service` records it).
-- The backup location is not in the desired state yet: it still comes from the
-  configuration file, as the administrator's password does while the desired state has no
-  `admin`.
+- The desired `backup_location` is where the log is archived to
+  ([continuous archiving](#continuous-archiving)).
+- While the desired state has no `admin`, the administrator's password comes from the
+  configuration file.
+
+### Continuous archiving
+
+The desired state's `backup_location` names the database's bucket: `endpoint` (`https`
+only), `region` and `bucket`. It holds no secret. [WAL-G](https://github.com/wal-g/wal-g)
+asks the metadata service for the instance's own credentials; the agent passes it none and
+writes none down. They need to read, write and list objects, and nothing else: the agent
+deletes no object.
+
+- **The location stays.** It is kept on the volume
+  (`/var/lib/postgresql/backup-location.json`), so archiving goes on after a restart, while
+  the service cannot be reached, and when a later answer leaves the field out. Nothing turns
+  it off. Another `bucket` is not used and is reported as `location_changed`; `endpoint` and
+  `region` may change. Once the service has named a location, the configuration file's
+  `backup` is not read.
+- **Without a restart.** `archive_mode` is always on, and the engine's `archive_command` is
+  the agent (`archive-segment`), which does nothing while there is no location.
+- **Every minute a segment is closed,** on an idle database too: the agent commits a small
+  transaction of its own, in no database of the customer's, and switches to the next
+  segment.
+- **Under `log/`** of the bucket, as WAL-G names it. A segment that is there with the same
+  content counts as archived; one with other content is never overwritten
+  (`log_conflict`).
+- **Failing storage never stops the engine** and holds up no commit and no report. One
+  segment has 60 seconds (`ORIGIN_DB_WALG_SEGMENT_TIMEOUT_SECS`), then WAL-G is ended with
+  everything it started. While the engine stops, pushes end in time for the stop. The engine
+  keeps what is not archived and tries again without end, so the log grows on the volume;
+  the agent never drops a segment to make room.
+- **A volume without a data directory** gets no new empty database while `log/` holds
+  something: the data is missing, not new. The agent starts no engine and reports
+  `data_missing`. While it cannot list `log/`, it waits. The check knows only what was
+  archived.
+
+The report has, once there is a location, `archive`:
+
+| Field | Is |
+| --- | --- |
+| `restorable_until` | The last full second before the newest of the agent's own transactions that is archived with every segment before it. Left out until there is one since the agent started |
+| `backlog_bytes` | The size of the closed segments that are not archived yet |
+| `backlog_since` | When the oldest of them was closed; left out without one |
+| `reason` | Why the last attempt failed: `storage_unreachable`, `storage_refused`, `log_conflict` or `internal`. `location_changed` and `data_missing` are reported as long as they hold, instead of any other |
+
+No report has the name of a bucket, a credential or text of WAL-G's or the engine's, and
+the agent's log has neither of the first two.
 
 ### Measurements
 
@@ -295,7 +345,8 @@ reproducible. It needs an `x86_64` CPU with AES, AVX2, ADX and BMI2 (most since 
 - **Network:** the engine listens on port 5432 of the host network; the agent talks to it
   over the local socket, and makes a TLS handshake with it over `127.0.0.1` to see which
   certificate it serves. Outgoing: the database service and the metadata service,
-  when configured, and WAL-G's connections to the configured backup location.
+  when configured, and WAL-G's connections to the backup location and, for its credentials,
+  to the metadata service.
 - **The node's counters:** `/proc/stat`, `/proc/diskstats` and the data volume's
   `statvfs`, for the measurements.
 - **Processes:** the engine and its tools (`initdb`, `psql`, `pg_isready`, `pg_ctl`,
@@ -311,6 +362,7 @@ reproducible. It needs an `x86_64` CPU with AES, AVX2, ADX and BMI2 (most since 
 | `status` | Prints the state, version, role, log position, whether it is in sync, and the parameters that wait for a restart, as JSON. |
 | `apply-parameters <file>` | Makes the JSON object in the file (`-` for stdin) the customer's parameters. Prints what was reloaded and what needs a restart. |
 | `set-admin-hash` | Reads a verifier from stdin and sets it. |
+| `archive-segment <file>` | The engine's `archive_command`: archives the file to the backup location, and does nothing without one. |
 
 With a database service configured, `apply-parameters` holds only until the next desired
 state is read.

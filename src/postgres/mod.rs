@@ -14,16 +14,17 @@
 
 mod client;
 mod defaults;
-mod files;
 mod logs;
 mod output;
 mod params;
 mod statistics;
 mod tls;
 
+use crate::backup;
 use crate::certificate::Certificate;
 use crate::engine::{ApplyOutcome, Engine, Parameters, Role, RunState, Status};
 use crate::error::{Error, Result};
+use crate::files;
 use crate::instance::Instance;
 use crate::log;
 use crate::measure::EngineReading;
@@ -98,6 +99,14 @@ fn privileged_extensions() -> Vec<&'static str> {
 /// 1.3, which has nothing else, is not set by this.
 const TLS12_CIPHERS: &str =
     "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305";
+
+/// The path of the running agent, which the engine calls to archive the log.
+fn agent_program() -> String {
+    std::env::current_exe().map_or_else(
+        |_| "/usr/local/bin/origin-database-agent".to_owned(),
+        |path| path.to_string_lossy().into_owned(),
+    )
+}
 
 /// The message of the line the engine refused with, without its time and process id.
 fn refusal(stderr: &str) -> String {
@@ -226,6 +235,37 @@ impl PostgresEngine {
         self.data_dir().join("PG_VERSION").exists()
     }
 
+    /// Where the engine's log is.
+    pub fn wal_dir(&self) -> PathBuf {
+        self.data_dir().join("pg_wal")
+    }
+
+    /// Commits a transaction of the agent's own and closes the segment of the
+    /// log it is in. Returns the last full second before the commit, in seconds
+    /// since 1970, and that segment's name.
+    pub fn close_log_segment(&self) -> Result<(u64, String)> {
+        let first = |sql: &str| -> Result<String> {
+            self.client()
+                .rows(sql, SQL_TIMEOUT)?
+                .into_iter()
+                .next()
+                .and_then(|row| row.into_iter().next())
+                .ok_or_else(|| Error::Engine("closing a segment returned nothing".into()))
+        };
+        // A message of a transaction: its commit is in the log, with a time,
+        // and in no database of the customer's.
+        let before = first(
+            "SELECT ceil(extract(epoch FROM clock_timestamp()))::bigint - 1, \
+                    pg_logical_emit_message(true, 'origin-database-agent', '')",
+        )?
+        .parse()
+        .map_err(|_| Error::Engine("the engine's time is not a number".into()))?;
+        // The segment the log is in now holds the commit, or comes after it.
+        let segment =
+            first("SELECT pg_walfile_name(pg_current_wal_insert_lsn()), pg_switch_wal()")?;
+        Ok((before, segment))
+    }
+
     /// The engine's state alone, cheaper than `status`.
     pub fn run_state(&self) -> Result<RunState> {
         Ok(match self.client().ready() {
@@ -303,7 +343,7 @@ impl PostgresEngine {
     /// A volume with another major's cluster holds the customer's data: a new,
     /// empty cluster next to it would be served in its place. Moving it to this
     /// major is `upgrade_major`.
-    fn refuse_other_majors(&self) -> Result<()> {
+    pub fn refuse_other_majors(&self) -> Result<()> {
         let root = &self.settings.data_root;
         let read = || Error::io(format!("read {}", root.display()));
         for entry in fs::read_dir(root).map_err(read())? {
@@ -374,6 +414,10 @@ impl PostgresEngine {
              # Where supautils installs the extensions (images/supautils/).\n\
              search_path = '\"$user\", public, {EXTENSIONS_SCHEMA}'\n\
              password_encryption = 'scram-sha-256'\n\
+             # The agent archives the log, once it has a backup location. On from\n\
+             # the start: a change of archive_mode needs a restart.\n\
+             archive_mode = on\n\
+             archive_command = {archive_command}\n\
              # Network connections use TLS (pg_hba.conf); conf.d/30-tls.conf turns it on.\n\
              ssl_min_protocol_version = 'TLSv1.2'\n\
              ssl_ciphers = '{TLS12_CIPHERS}'\n\
@@ -390,6 +434,10 @@ impl PostgresEngine {
              # Also no statement in an error's CONTEXT, QUERY or DETAIL lines.\n\
              log_error_verbosity = terse\n\
              {includes}\n",
+            archive_command = params::quote(&format!(
+                "\"{}\" archive-segment \"%p\"",
+                agent_program().replace('%', "%%")
+            )),
             socket = params::quote(&self.settings.run_dir.to_string_lossy()),
             extensions = params::quote(&privileged_extensions().join(",")),
         )
@@ -618,6 +666,9 @@ impl PostgresEngine {
             .arg(self.data_dir())
             .stdin(Stdio::null())
             .stderr(Stdio::piped());
+        // The archive command is the agent's, and reads the same settings.
+        cmd.envs(self.settings.environment());
+        backup::resume(&self.settings.run_dir)?;
         let mut child = cmd.spawn().map_err(Error::io("start postgres"))?;
         let failed = &self.failed_logins;
         self.output = child
@@ -813,6 +864,12 @@ impl Engine for PostgresEngine {
         }
         let started = Instant::now();
         let grace = self.settings.stop_grace;
+
+        // The shutdown waits for the log to be archived: a push ends in time.
+        backup::stop_by(
+            &self.settings.run_dir,
+            grace.saturating_sub(Duration::from_secs(5)).max(grace / 2),
+        );
 
         // Little is left to write at the shutdown, within the grace period.
         self.step_unchecked("checkpoint");

@@ -1,5 +1,6 @@
 //! What the service's requests carry. Fields it adds later are ignored.
 
+use crate::backup::{ArchiveReport, Location};
 use crate::config::ParamValue;
 use crate::engine::{Parameters, RunState};
 use crate::measure::Measurements;
@@ -16,6 +17,8 @@ pub struct DesiredState {
     pub parameters: BTreeMap<String, ParamValue>,
     /// The administrator the customer logs in as, once the database has one.
     pub admin: Option<DesiredAdmin>,
+    /// Where the database is backed up to, once it has a location.
+    pub backup_location: Option<Location>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -54,6 +57,7 @@ impl std::fmt::Debug for DesiredState {
             .field("engine_version", &self.engine_version)
             .field("parameters", &self.parameters.keys().collect::<Vec<_>>())
             .field("admin", &self.admin)
+            .field("backup_location", &self.backup_location)
             .finish()
     }
 }
@@ -98,6 +102,9 @@ pub struct Report {
     /// When the certificate the engine serves expires.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub certificate_expires_at: Option<String>,
+    /// The archive of the log, once the database has a backup location.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archive: Option<ArchiveReport>,
     /// What the agent measured, in the contract's names and integers.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub measurements: Option<Measurements>,
@@ -133,6 +140,7 @@ impl Report {
                 .collect(),
             admin_password_version: None,
             certificate_expires_at: None,
+            archive: None,
             measurements: None,
         }
     }

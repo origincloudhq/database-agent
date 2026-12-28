@@ -569,6 +569,7 @@ impl Stub {
         std::fs::write(dir.join("cert.pem"), signed.cert.pem()).unwrap();
         std::fs::write(dir.join("key.pem"), signed.signing_key.serialize_pem()).unwrap();
         std::fs::write(dir.join("stub.py"), include_str!("../fixtures/stub.py")).unwrap();
+        std::fs::write(dir.join("s3.py"), include_str!("../fixtures/s3.py")).unwrap();
         let stub = Stub { name, dir };
         let out = docker(&["network", "create", &stub.name]);
         assert!(out.ok, "docker network create failed: {}", out.stderr);
@@ -673,6 +674,24 @@ impl Stub {
         let mut full = vec!["exec", &self.name, "python", "-c", script];
         full.extend_from_slice(args);
         docker(&full)
+    }
+
+    /// What object storage does from now on: `refuse`, `hang`, or `` to work.
+    pub fn storage(&self, mode: &str) {
+        let out = self.python(
+            "import sys; open('/tmp/s3-mode', 'w').write(sys.argv[1])",
+            &[mode],
+        );
+        assert!(out.ok, "{}", out.stderr);
+    }
+
+    /// The requests object storage has had, as `<method> <path> <status>`.
+    pub fn storage_requests(&self) -> Vec<String> {
+        docker(&["logs", &self.name])
+            .stdout
+            .lines()
+            .filter_map(|l| l.strip_prefix("s3 ").map(str::to_owned))
+            .collect()
     }
 
     /// The service goes away.

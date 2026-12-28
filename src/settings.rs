@@ -2,6 +2,7 @@
 //! elsewhere.
 
 use crate::error::{Error, Result};
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -23,8 +24,10 @@ pub struct Settings {
     /// How long a planned stop may take. The container gets 30 seconds.
     pub stop_grace: Duration,
     pub walg: PathBuf,
-    /// How long one call of WAL-G may take.
+    /// How long one small call of WAL-G may take: one object, a listing, a check.
     pub walg_timeout: Duration,
+    /// How long WAL-G may take for one segment of the log.
+    pub walg_segment_timeout: Duration,
 }
 
 impl Settings {
@@ -55,7 +58,14 @@ impl Settings {
             })?),
             None => Duration::from_secs(20),
         };
+        let walg_segment_timeout = match get("ORIGIN_DB_WALG_SEGMENT_TIMEOUT_SECS") {
+            Some(s) => Duration::from_secs(s.parse().map_err(|_| {
+                Error::Config("ORIGIN_DB_WALG_SEGMENT_TIMEOUT_SECS is not a number".into())
+            })?),
+            None => Duration::from_secs(60),
+        };
         Ok(Self {
+            walg_segment_timeout,
             walg: get("ORIGIN_DB_WALG")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("/usr/local/bin/wal-g")),
@@ -77,5 +87,32 @@ impl Settings {
             major,
             stop_grace,
         })
+    }
+
+    /// The environment from which `from_env` reads these settings again, in a
+    /// program the engine starts.
+    pub fn environment(&self) -> Vec<(&'static str, OsString)> {
+        let mut environment: Vec<(&'static str, OsString)> = vec![
+            ("ORIGIN_DB_ENGINE", self.engine.clone().into()),
+            ("ORIGIN_DB_ENGINE_MAJOR", self.major.to_string().into()),
+            ("ORIGIN_DB_WALG", self.walg.clone().into()),
+            ("ORIGIN_DB_BIN_DIR", self.bin_dir.clone().into()),
+            ("ORIGIN_DB_DATA_ROOT", self.data_root.clone().into()),
+            ("ORIGIN_DB_RUN_DIR", self.run_dir.clone().into()),
+            ("ORIGIN_DB_AGENT_CONFIG", self.config_path.clone().into()),
+            (
+                "ORIGIN_DB_WALG_TIMEOUT_SECS",
+                self.walg_timeout.as_secs().to_string().into(),
+            ),
+            (
+                "ORIGIN_DB_WALG_SEGMENT_TIMEOUT_SECS",
+                self.walg_segment_timeout.as_secs().to_string().into(),
+            ),
+        ];
+        // The trusted certificates, where they are not the system's.
+        if let Some(file) = std::env::var_os("SSL_CERT_FILE") {
+            environment.push(("SSL_CERT_FILE", file));
+        }
+        environment
     }
 }

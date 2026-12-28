@@ -32,6 +32,7 @@ impl Volume {
             stop_grace: Duration::from_secs(1),
             walg: PathBuf::from("wal-g"),
             walg_timeout: Duration::from_secs(1),
+            walg_segment_timeout: Duration::from_secs(1),
         };
         let instance = Instance {
             memory_mib: 1024,

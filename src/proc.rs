@@ -2,7 +2,8 @@
 
 use crate::error::{Error, Result};
 use std::io::{Read, Write};
-use std::process::{Command, ExitStatus, Stdio};
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{PoisonError, RwLock, RwLockReadGuard};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -24,7 +25,62 @@ pub struct Output {
 
 /// Runs `cmd` with `stdin` on its standard input, collects its output, and kills
 /// it when it takes longer than `timeout`.
-pub fn run(mut cmd: Command, stdin: Option<&[u8]>, timeout: Duration) -> Result<Output> {
+pub fn run(cmd: Command, stdin: Option<&[u8]>, timeout: Duration) -> Result<Output> {
+    let name = cmd.get_program().to_string_lossy().into_owned();
+    let deadline = Instant::now() + timeout;
+    wait(cmd, stdin, false, &mut || deadline)?.ok_or_else(|| {
+        Error::Engine(format!(
+            "{name} did not finish within {}s",
+            timeout.as_secs()
+        ))
+    })
+}
+
+/// Runs `cmd` in a process group of its own, until the time `deadline` gives,
+/// which is asked again while it runs. `None` when it ran out. Either way no
+/// process the program started is left, and none is left when this one is
+/// killed.
+pub fn run_group(
+    mut cmd: Command,
+    deadline: &mut dyn FnMut() -> Instant,
+) -> Result<Option<Output>> {
+    cmd.process_group(0);
+    // SAFETY: prctl is safe between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            // Sent when the thread that waits for the program ends.
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    wait(cmd, None, true, deadline)
+}
+
+/// Whether the child has ended; it is not reaped, so its group is still its own.
+fn ended(child: &Child) -> bool {
+    // SAFETY: a zeroed siginfo_t is a valid one.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer; WNOWAIT leaves the child to be waited for.
+    let found = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            child.id(),
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    // SAFETY: waitid filled it, or left it zeroed.
+    found != 0 || unsafe { info.si_pid() } != 0
+}
+
+fn wait(
+    mut cmd: Command,
+    stdin: Option<&[u8]>,
+    group: bool,
+    deadline: &mut dyn FnMut() -> Instant,
+) -> Result<Option<Output>> {
     let name = cmd.get_program().to_string_lossy().into_owned();
     cmd.stdin(if stdin.is_some() {
         Stdio::piped()
@@ -50,27 +106,96 @@ pub fn run(mut cmd: Command, stdin: Option<&[u8]>, timeout: Duration) -> Result<
     let out = reader(Box::new(child.stdout.take().expect("piped")));
     let err = reader(Box::new(child.stderr.take().expect("piped")));
 
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        if let Some(status) = child
-            .try_wait()
-            .map_err(Error::io(format!("wait for {name}")))?
-        {
-            break status;
+    let timed_out = loop {
+        let done = if group {
+            ended(&child)
+        } else {
+            child
+                .try_wait()
+                .map_err(Error::io(format!("wait for {name}")))?
+                .is_some()
+        };
+        if done {
+            break false;
         }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(Error::Engine(format!(
-                "{name} did not finish within {}s",
-                timeout.as_secs()
-            )));
+        // The deadline first: one that is "now" has to be past.
+        let until = deadline();
+        if Instant::now() >= until {
+            break true;
         }
         thread::sleep(Duration::from_millis(10));
     };
-    Ok(Output {
+    if group {
+        // What it started and left behind goes with it.
+        // SAFETY: the group's leader has not been waited for.
+        unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+    }
+    if timed_out {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok(None);
+    }
+    let status = child
+        .wait()
+        .map_err(Error::io(format!("wait for {name}")))?;
+    Ok(Some(Output {
         status,
         stdout: out.join().unwrap_or_default(),
         stderr: err.join().unwrap_or_default(),
-    })
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gone(pid: &str) -> bool {
+        // Killed and not yet reaped counts as gone.
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
+            stat.rsplit(')').next().unwrap().trim().starts_with('Z')
+        })
+    }
+
+    #[test]
+    fn a_deadline_that_becomes_now_ends_the_call() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "exec sleep 30"]);
+        let started = Instant::now();
+        // As when a stop is asked for while the program runs.
+        let out = run_group(cmd, &mut || {
+            let now = Instant::now();
+            if now - started < Duration::from_millis(100) {
+                now + Duration::from_secs(20)
+            } else {
+                now
+            }
+        })
+        .unwrap();
+        assert!(out.is_none());
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_call_that_runs_out_leaves_no_process() {
+        let file = std::env::temp_dir().join(format!("odb-group-{}", std::process::id()));
+        for end in ["wait", "exit 0"] {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args([
+                "-c",
+                &format!("sleep 30 & echo $! > {}; {end}", file.display()),
+            ]);
+            let started = Instant::now();
+            let deadline = started + Duration::from_secs(2);
+            let out = run_group(cmd, &mut || deadline).unwrap();
+            assert_eq!(out.is_none(), end == "wait");
+            assert!(started.elapsed() < Duration::from_secs(10));
+            let pid = std::fs::read_to_string(&file).unwrap();
+            let until = Instant::now() + Duration::from_secs(5);
+            while !gone(pid.trim()) {
+                assert!(Instant::now() < until, "a process is left");
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let _ = std::fs::remove_file(file);
+    }
 }
