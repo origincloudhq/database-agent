@@ -15,6 +15,7 @@
 mod client;
 mod defaults;
 mod files;
+mod output;
 mod params;
 mod tls;
 
@@ -26,6 +27,7 @@ use crate::log;
 use crate::scram::ScramVerifier;
 use crate::settings::Settings;
 use client::{Client, Readiness, quote_ident, quote_literal};
+use output::Output;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -87,6 +89,11 @@ fn privileged_extensions() -> Vec<&'static str> {
         .collect()
 }
 
+/// TLS 1.2 with authenticated encryption only, for the agent's ECDSA key. TLS
+/// 1.3, which has nothing else, is not set by this.
+const TLS12_CIPHERS: &str =
+    "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305";
+
 /// The message of the line the engine refused with, without its time and process id.
 fn refusal(stderr: &str) -> String {
     let lines = || stderr.lines().filter(|l| !l.trim().is_empty());
@@ -124,6 +131,8 @@ pub struct PostgresEngine {
     instance: Instance,
     admin_user: String,
     child: Option<Child>,
+    /// The log of the postmaster started last.
+    output: Option<Output>,
     /// Set when the agent was asked to stop: waits end early.
     interrupt: Arc<AtomicBool>,
 }
@@ -135,6 +144,7 @@ impl PostgresEngine {
             instance,
             admin_user: "admin".into(),
             child: None,
+            output: None,
             interrupt: Arc::default(),
         }
     }
@@ -156,6 +166,21 @@ impl PostgresEngine {
 
     /// Whether the agent runs the engine itself.
     pub fn is_child_alive(&mut self) -> Result<bool> {
+        let alive = self.child_runs()?;
+        if !alive {
+            // Its last words, before the agent may leave.
+            self.drain_log();
+        }
+        Ok(alive)
+    }
+
+    fn drain_log(&self) {
+        if let Some(output) = &self.output {
+            output.drain();
+        }
+    }
+
+    fn child_runs(&mut self) -> Result<bool> {
         match self.child.as_mut().map(Child::try_wait) {
             None => Ok(false),
             Some(Ok(status)) => Ok(status.is_none()),
@@ -337,6 +362,7 @@ impl PostgresEngine {
              password_encryption = 'scram-sha-256'\n\
              # Network connections use TLS (pg_hba.conf); conf.d/30-tls.conf turns it on.\n\
              ssl_min_protocol_version = 'TLSv1.2'\n\
+             ssl_ciphers = '{TLS12_CIPHERS}'\n\
              logging_collector = off\n\
              log_destination = 'stderr'\n\
              log_line_prefix = '%m [%p] %q%u@%d '\n\
@@ -569,8 +595,13 @@ impl PostgresEngine {
     /// Starts the postmaster and returns when it accepts connections.
     fn start_postgres(&mut self) -> Result<()> {
         let mut cmd = self.client().command("postgres");
-        cmd.arg("-D").arg(self.data_dir()).stdin(Stdio::null());
-        self.child = Some(cmd.spawn().map_err(Error::io("start postgres"))?);
+        cmd.arg("-D")
+            .arg(self.data_dir())
+            .stdin(Stdio::null())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(Error::io("start postgres"))?;
+        self.output = child.stderr.take().map(Output::forward);
+        self.child = Some(child);
 
         self.step("ready")?;
         loop {
@@ -580,6 +611,7 @@ impl PostgresEngine {
                 .and_then(|c| c.try_wait().ok().flatten())
             {
                 self.child = None;
+                self.drain_log();
                 return Err(Error::Engine(format!(
                     "postgres exited while starting: {st}"
                 )));
@@ -689,7 +721,11 @@ impl Engine for PostgresEngine {
         self.step_unchecked("shutdown");
         Self::signal(&child, libc::SIGINT);
         let left = grace.saturating_sub(started.elapsed());
-        match Self::wait_exit(&mut child, left)? {
+        let exited = Self::wait_exit(&mut child, left)?;
+        if exited.is_some() {
+            self.drain_log();
+        }
+        match exited {
             Some(st) if st.success() => {
                 log::info("the engine shut down cleanly");
                 Ok(())
@@ -706,6 +742,7 @@ impl Engine for PostgresEngine {
                     let _ = child.kill();
                     let _ = child.wait();
                 }
+                self.drain_log();
                 Err(Error::Engine(
                     "the engine did not shut down within the grace period".into(),
                 ))

@@ -29,6 +29,8 @@ rustls-graviola = "0.4"
 # The key of the engine's certificate, and its signing request.
 graviola = "0.4"
 rustls-native-certs = "0.8"
+# The private key is wiped from memory when it is dropped.
+zeroize = "1"
 
 # The tests' certificates.
 [dev-dependencies]

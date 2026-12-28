@@ -7,6 +7,7 @@ use crate::crypto;
 use crate::error::{Error, Result};
 use graviola::hashing::Sha256;
 use graviola::signing::ecdsa::{P256, SigningKey};
+use zeroize::Zeroizing;
 
 const SEQUENCE: u8 = 0x30;
 const BIT_STRING: u8 = 0x03;
@@ -21,7 +22,7 @@ const ECDSA_WITH_SHA256: &[u8] = &[
 
 pub struct Request {
     /// The private key, PKCS#8 in PEM. It stays on the instance.
-    pub key: String,
+    pub key: Zeroizing<String>,
     /// The signing request in PEM, which is what the service gets.
     pub request: String,
 }
@@ -31,8 +32,8 @@ impl Request {
         crypto::supported()?;
         let failed = |_| Error::Engine("a key and its signing request cannot be made".into());
         let signing = SigningKey::<P256>::generate().map_err(failed)?;
-        let mut key = [0; 256];
-        let key = signing.to_pkcs8_der(&mut key).map_err(failed)?;
+        let mut key = Zeroizing::new([0; 256]);
+        let key = signing.to_pkcs8_der(&mut *key).map_err(failed)?;
         let mut public = [0; 128];
         let public = signing.to_spki_der(&mut public).map_err(failed)?;
 
@@ -51,7 +52,7 @@ impl Request {
             &[&info[..], ECDSA_WITH_SHA256, &signature].concat(),
         );
         Ok(Self {
-            key: pem::encode("PRIVATE KEY", key),
+            key: Zeroizing::new(pem::encode("PRIVATE KEY", key)),
             request: pem::encode("CERTIFICATE REQUEST", &request),
         })
     }

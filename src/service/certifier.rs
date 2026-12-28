@@ -1,6 +1,6 @@
 //! The thread that gets the engine's certificate: as soon as the agent has
-//! none, and again from the time the service named with the last one. Each
-//! request has a new key. What it gets it hands to the agent's main loop, which
+//! none, and again from the last one's time of renewal. Each request has a new
+//! key. What it gets it hands to the agent's main loop, which
 //! alone changes the engine, and waits to hear what became of it.
 
 use super::client::{Client, Failure};
@@ -130,11 +130,11 @@ fn request(client: &mut Client) -> Result<Certificate, (String, Option<Failure>)
     let issued = client
         .certificate(&made.request)
         .map_err(|e| (e.to_string(), Some(e)))?;
-    Certificate::new(
+    Certificate::issued(
         &made.key,
         &issued.certificate_chain,
         &issued.renew_after,
-        &issued.expires_at,
+        SystemTime::now(),
     )
     .map_err(|e| (e.to_string(), None))
 }

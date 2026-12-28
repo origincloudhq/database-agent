@@ -79,7 +79,6 @@ pub struct Issued {
     /// The server's certificate, then each intermediate.
     pub certificate_chain: String,
     pub renew_after: String,
-    pub expires_at: String,
 }
 
 /// `POST /v1/agent/reports`. It holds no value of a parameter and no text of

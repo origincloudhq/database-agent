@@ -6,7 +6,9 @@ mod common;
 
 use common::authority::{Authority, NAME, answer_with};
 use common::*;
+use origin_database_agent::time::format_utc;
 use serde_json::Value;
+use std::time::{Duration, SystemTime};
 
 fn status(c: &Container) -> Value {
     let out = c.agent(&["status"], None);
@@ -1099,6 +1101,43 @@ fn every_network_connection_needs_tls() {
     }
 }
 
+/// Shakes hands as a client that offers `ciphers` alone, and TLS 1.2 at most.
+const HANDSHAKE: &str = r#"
+import socket, ssl, sys
+context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+context.check_hostname = False
+context.verify_mode = ssl.CERT_NONE
+context.maximum_version = ssl.TLSVersion.TLSv1_2
+context.set_ciphers(sys.argv[2])
+server = socket.create_connection((sys.argv[1], 5432), timeout=10)
+server.sendall(bytes.fromhex("0000000804d2162f"))
+assert server.recv(1) == b"S"
+print(context.wrap_socket(server).cipher()[0])
+"#;
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn a_client_with_cbc_suites_alone_is_refused() {
+    let stub = Stub::start();
+    let c = Container::launch(
+        &Options {
+            config: &config_with(HASH_A, "{}"),
+            env: &[],
+        },
+        &stub.agent_args(),
+        Some(&self_signed()),
+    );
+    c.wait_runs(1);
+    let handshake = |ciphers: &str| stub.python(HANDSHAKE, &[&c.name, ciphers]);
+    let aead = handshake("ECDHE-ECDSA-AES128-GCM-SHA256");
+    assert!(aead.ok, "{}\n{}", aead.stderr, c.logs());
+    let cbc = handshake(
+        "ECDHE-ECDSA-AES128-SHA:ECDHE-ECDSA-AES256-SHA:ECDHE-ECDSA-AES128-SHA256:ECDHE-ECDSA-AES256-SHA384",
+    );
+    assert!(!cbc.ok, "{}", cbc.stdout);
+    assert!(cbc.stderr.contains("handshake failure"), "{}", cbc.stderr);
+}
+
 #[test]
 #[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
 fn before_the_first_certificate_no_one_comes_in_over_the_network() {
@@ -1158,17 +1197,16 @@ fn the_services_certificate_and_password_reach_the_engine_and_are_renewed() {
         &stub.agent_args(),
     );
     let first = Authority::default();
-    // Renewed at once: the agent waits a minute between two all the same.
-    stub.certify(0, |body| {
-        first.answer(body, "2001-01-01T00:00:00Z", VALID_UNTIL)
-    });
+    // Near its expiry: a start of the agent with it asks for the next one at once.
+    let soon = format_utc(SystemTime::now() + Duration::from_secs(3600));
+    stub.certify(0, |body| first.answer(body, VALID_UNTIL, &soon));
     c.wait_runs(1);
     stub.wait_report(
         0,
         &[
             r#""health":"healthy""#,
             r#""admin_password_version":"v-1""#,
-            r#""certificate_expires_at":"2099-01-01T00:00:00Z""#,
+            &format!(r#""certificate_expires_at":"{soon}""#),
         ],
     );
     let out = connect_verified(&c, PASSWORD_A, &first);
@@ -1191,16 +1229,20 @@ fn the_services_certificate_and_password_reach_the_engine_and_are_renewed() {
     assert!(!connect(&c, PASSWORD_A, "sslmode=require").ok);
 
     // A renewal the engine cannot load: it goes on with the certificate it has.
+    c.stop();
+    c.start();
+    c.wait_runs(2);
     let started_at = c.superuser_sql("SELECT pg_postmaster_start_time()").stdout;
     let second = Authority::default();
     stub.certify(1, |body| {
         let answer: Value =
-            serde_json::from_str(&second.answer(body, VALID_UNTIL, VALID_UNTIL)).unwrap();
+            serde_json::from_str(&second.answer(body, VALID_UNTIL, "2097-01-01T00:00:00Z"))
+                .unwrap();
         let chain = answer["certificate_chain"].as_str().unwrap();
         answer_with(
             &format!("{chain}{NO_CERTIFICATE}"),
             VALID_UNTIL,
-            "2097-01-01T00:00:00Z",
+            VALID_UNTIL,
         )
     });
     until("the refusal", &c, || {
@@ -1232,7 +1274,7 @@ fn the_services_certificate_and_password_reach_the_engine_and_are_renewed() {
     );
     c.stop();
     c.start();
-    c.wait_runs(2);
+    c.wait_runs(3);
     until("the service's password", &c, || {
         connect(&c, PASSWORD_B, "sslmode=require").ok
     });
@@ -1242,7 +1284,7 @@ fn the_services_certificate_and_password_reach_the_engine_and_are_renewed() {
     stub.stop();
     c.stop();
     c.start();
-    c.wait_runs(3);
+    c.wait_runs(4);
     let out = connect_verified(&c, PASSWORD_B, &second);
     assert!(out.ok, "{}\n{}", out.stderr, c.logs());
     assert!(!connect(&c, PASSWORD_A, "sslmode=require").ok);

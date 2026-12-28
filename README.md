@@ -199,20 +199,34 @@ The engine serves a certificate the service signed (`POST /v1/agent/certificates
 
 - **The key is made on the instance and never leaves it:** ECDSA P-256. The service gets a
   signing request with an empty subject, and sets the name and the lifetime itself.
-- **Kept** with the chain and the service's `renew_after` and `expires_at` in one file,
+- **Kept** with the chain and the time of its renewal in one file,
   `/var/lib/postgresql/tls/server.pem`, readable by the engine's user alone, outside the
   data directory: a restart serves it at once, also while the service cannot be reached,
   and no backup holds the key.
-- **Asked for** as soon as the agent has no usable one, and from `renew_after` on with a
-  new key, with a backoff of its own: a certificate that cannot be had holds up neither
+- **Asked for** as soon as the agent has no usable one, and from the time of renewal on with
+  a new key, with a backoff of its own: a certificate that cannot be had holds up neither
   reads nor reports.
+- **Renewed on its own dates.** The expiry the agent reports is the certificate's
+  `notAfter`; the service's `expires_at` is not read. An issued certificate that has
+  expired, or that starts more than 5 minutes ahead of the instance's clock, is refused.
+  The service's `renew_after` is kept between 5 minutes from now and 24 hours before the
+  expiry (the 5 minutes win for a certificate that lives shorter than that), and a stored
+  certificate is renewed 24 hours before its expiry at the latest, whatever its file says.
 - **Loaded without a restart.** A handshake with the engine shows that it serves the new
-  one, and only then is its expiry reported. When the engine does not take it, the one
-  before is put back. An engine that does not start with the stored one starts without
-  TLS, so without network connections, and another is asked for.
+  one, and only then is its expiry reported. When the engine does not take it, or it cannot
+  be put in place, the one before is put back.
+- **Kept through a failed start.** When the engine does not start and its log does not
+  blame the certificate or key, it is tried once more as it is. An engine that still does
+  not start is started without TLS, so without network connections, and another
+  certificate is asked for. The pair is removed when the engine said it cannot load it,
+  and moved to `tls/server.pem.bad` otherwise, until a new certificate is served.
 - **Before the first certificate** the engine runs and refuses every network connection:
   the agent never makes a certificate of its own. After one expired, the engine still
   serves it, so clients that verify it refuse it.
+
+TLS 1.2 is offered with authenticated encryption only (`ssl_ciphers`):
+`ECDHE-ECDSA-AES128-GCM-SHA256`, `ECDHE-ECDSA-AES256-GCM-SHA384` and
+`ECDHE-ECDSA-CHACHA20-POLY1305`. TLS 1.3 keeps PostgreSQL's suites, which all are.
 
 A client verifies the server with `sslmode=verify-full` against the service's authorities.
 Without a database service, no certificate is asked for: network connections work only
@@ -416,8 +430,8 @@ ORIGIN_DB_TEST_IMAGE=origin-database-agent-postgresql:18 \
   cargo test --test engine --test image -- --ignored --test-threads=2
 ```
 
-The engine tests cover TLS (none without it, the certificate, its renewal and one the
-engine cannot load), the service's password, a kill at every step of the first initialization (and in the
+The engine tests cover TLS (none without it, no CBC suite, the certificate, its renewal and
+one the engine cannot load), the service's password, a kill at every step of the first initialization (and in the
 middle of `initdb` and of the start), a stop with an open idle connection (well within
 30 seconds, with no recovery at the next start), parameters (reload, restart, refusal),
 the admin's rights, and that no log line holds the password hash.

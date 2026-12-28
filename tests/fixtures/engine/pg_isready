@@ -1,0 +1,2 @@
+#!/bin/sh
+test -e "$HOME/ready" || exit 1
