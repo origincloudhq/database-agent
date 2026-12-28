@@ -2226,7 +2226,9 @@ fn a_backup_that_lacks_something_is_not_complete() {
         ),
     ] {
         db.stub.storage(&format!("drop:{dropped}"));
-        db.ask(&[(id, kind, &soon(25))]);
+        // Up to 15 seconds pass before it is read; one attempt has to end in
+        // what is left, or `timed_out` is all there is to say.
+        db.ask(&[(id, kind, &soon(45))]);
         let failed = db.wait_backup(id, "failed");
         assert_eq!(failed["reason"], reason, "{id}: {}", c.logs());
         assert!(failed.get("completed_at").is_none(), "{failed}");
@@ -2285,7 +2287,9 @@ fn a_backup_that_cannot_be_taken_is_retried_ended_or_failed_and_holds_nothing_up
 
     // Refused: repeated, then given up.
     db.stub.storage("refuse");
-    db.ask(&[("refused", "scheduled", &soon(20))]);
+    // The service's state is read every 15 seconds: the time left after that has
+    // to reach the report after it, which is the first sure to say why.
+    db.ask(&[("refused", "scheduled", &soon(45))]);
     until("a reason while it waits", c, || {
         db.backup("refused")
             .is_some_and(|b| b["state"] == "waiting" && b["reason"] == "storage_refused")
