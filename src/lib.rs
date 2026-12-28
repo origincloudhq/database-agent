@@ -9,6 +9,7 @@ pub mod engine;
 pub mod error;
 pub mod instance;
 pub mod log;
+pub mod measure;
 pub mod postgres;
 pub mod privs;
 pub mod proc;

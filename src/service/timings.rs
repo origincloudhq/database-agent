@@ -14,6 +14,8 @@ pub struct Timings {
     pub backoff_max: Duration,
     /// Between two reports for a change: the service takes 30 requests a minute.
     pub change_gap: Duration,
+    /// How long before a report its measurements are asked for.
+    pub measure_lead: Duration,
 }
 
 impl Default for Timings {
@@ -24,6 +26,7 @@ impl Default for Timings {
             backoff_first: Duration::from_secs(1),
             backoff_max: Duration::from_secs(60),
             change_gap: Duration::from_secs(2),
+            measure_lead: Duration::from_secs(5),
         }
     }
 }

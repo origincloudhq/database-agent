@@ -6,6 +6,7 @@ use super::api::{DesiredState, Health, Report};
 use super::client::{Client, Failure};
 use super::timings::Timings;
 use crate::engine::RunState;
+use crate::measure::Measurements;
 use crate::time;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -27,7 +28,17 @@ pub trait Source: Send {
     fn state(&mut self) -> RunState;
     /// Asked for a report of a running engine.
     fn details(&mut self) -> Details;
+    /// Asked for ahead of a report: measurements are wanted for it. Must not
+    /// wait.
+    fn request_measurements(&mut self) {}
+    /// What has been measured by now, for the report being sent. Must not wait.
+    fn take_measurements(&mut self) -> Option<Measurements> {
+        None
+    }
 }
+
+/// The largest report the service takes.
+const MAX_REPORT: usize = 16 * 1024;
 
 #[derive(Default)]
 struct Shared {
@@ -172,11 +183,17 @@ impl Reporter {
         let mut hold = due;
         let mut reported = due;
         let mut failures = 0u32;
+        // The report the last measurements were asked for.
+        let mut measured_for = None;
         while !self.shared.finish.load(Ordering::SeqCst) {
             let state = self.state();
             let now = Instant::now();
             let changed = self.attempted != Some(self.seen(state));
             let poll = now >= due;
+            if measured_for != Some(due) && now + self.timings.measure_lead >= due {
+                measured_for = Some(due);
+                self.source.request_measurements();
+            }
             if now >= hold && (poll || (changed && now >= reported + self.timings.change_gap)) {
                 reported = now;
                 match self.round(state, poll) {
@@ -276,12 +293,13 @@ impl Reporter {
             }
         }
         if !self.other_engine {
-            self.send(state)?;
+            self.send(state, poll)?;
         }
         failed.map_or(Ok(()), Err)
     }
 
-    fn send(&mut self, state: RunState) -> Result<(), Failure> {
+    /// With `measure`, the report takes what has been measured.
+    fn send(&mut self, state: RunState, measure: bool) -> Result<(), Failure> {
         let details = if state == RunState::Running {
             self.source.details()
         } else {
@@ -301,14 +319,27 @@ impl Reporter {
             .shared
             .certificate()
             .filter(|_| state == RunState::Running);
+        // Without the measurements, which differ from report to report.
         if self.refused.as_ref() == Some(&report) {
             return Ok(());
+        }
+        let unmeasured = report.clone();
+        if measure {
+            report.measurements = self.source.take_measurements().and_then(|mut m| {
+                if state != RunState::Running {
+                    m.leave_out_the_engines();
+                }
+                (!m.is_empty()).then_some(m)
+            });
+            if serde_json::to_vec(&report).is_ok_and(|body| body.len() > MAX_REPORT) {
+                report.measurements = None;
+            }
         }
         match self.client.report(&report) {
             Ok(()) => self.refused = None,
             Err(Failure::Refused(why)) => {
                 (self.log)(&format!("the database service refused the report: {why}"));
-                self.refused = Some(report);
+                self.refused = Some(unmeasured);
             }
             Err(e) => return Err(e),
         }

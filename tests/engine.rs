@@ -1321,3 +1321,332 @@ fn a_certificate_the_engine_cannot_load_does_not_keep_it_down() {
     let left = docker(&["exec", &c.name, "ls", "/var/lib/postgresql/tls"]);
     assert_eq!(left.stdout.trim(), "");
 }
+
+/// A database with a service it reports to, ready for its customer.
+struct Reporting {
+    // Removed before the stub: the stub's network must be empty.
+    c: Container,
+    stub: Stub,
+}
+
+impl Reporting {
+    fn start() -> Reporting {
+        let stub = Stub::start();
+        stub.desire(&format!(
+            r#"{{"engine":"postgresql","engine_version":"{}","parameters":{{}}}}"#,
+            major()
+        ));
+        let config = format!(
+            r#"{{"admin":{{"password_hash":"{HASH_A}"}},"service":{{"endpoint":"https://stub:8443","metadata_endpoint":"http://stub:8080"}}}}"#
+        );
+        let c = Container::launch(
+            &Options {
+                config: &config,
+                env: &[],
+            },
+            &stub.agent_args(),
+            Some(&self_signed()),
+        );
+        c.wait_runs(1);
+        Reporting { c, stub }
+    }
+
+    /// The `measurements` of every report so far that has them.
+    fn all(&self) -> Vec<Value> {
+        self.stub
+            .reports()
+            .iter()
+            .filter_map(|r| {
+                serde_json::from_str::<Value>(r)
+                    .unwrap()
+                    .get("measurements")
+                    .cloned()
+            })
+            .collect()
+    }
+
+    /// The measurements of a report that was measured after this call.
+    fn next(&self) -> Value {
+        // The second from now: the first may have been measured before.
+        let skip = self.all().len() + 1;
+        let engine = |m: &Value| m["counters"].get("transactions").is_some();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        loop {
+            if let Some(m) = self.all().into_iter().skip(skip).find(engine) {
+                return m;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no measurements: {:?}\n{}",
+                self.stub.reports(),
+                self.c.logs()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+    }
+}
+
+fn counter(m: &Value, name: &str) -> u64 {
+    m["counters"][name]
+        .as_u64()
+        .unwrap_or_else(|| panic!("no {name} in {m}"))
+}
+
+fn level(m: &Value, name: &str) -> u64 {
+    m["levels"][name]
+        .as_u64()
+        .unwrap_or_else(|| panic!("no {name} in {m}"))
+}
+
+/// No counter of one run falls.
+fn assert_never_falls(all: &[Value]) {
+    for pair in all.windows(2) {
+        if pair[0]["run"] != pair[1]["run"] {
+            continue;
+        }
+        for (name, value) in pair[1]["counters"].as_object().unwrap() {
+            if let Some(before) = pair[0]["counters"][name].as_u64() {
+                assert!(value.as_u64().unwrap() >= before, "{name} fell: {pair:?}");
+            }
+        }
+    }
+}
+
+fn transactions(n: usize) -> String {
+    "SELECT 1;\n".repeat(n)
+}
+
+/// What autovacuum and the engine's own upkeep may add between two reports.
+const UPKEEP: u64 = 100;
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn what_is_measured_moves_by_what_the_load_did() {
+    let db = Reporting::start();
+    let c = &db.c;
+    // The service's password, set during the run: the agent's sessions for it
+    // are not the customer's.
+    db.stub.desire(&format!(
+        r#"{{"engine":"postgresql","engine_version":"{}","parameters":{{}},"admin":{{"user":"admin","password_version":"v1","password_verifier":"{HASH_A}"}}}}"#,
+        major()
+    ));
+    db.stub
+        .wait_report(0, &[r#""admin_password_version":"v1""#]);
+    let idle = db.next();
+    for name in ["new_connections", "failed_logins"] {
+        assert_eq!(counter(&idle, name), 0, "{idle}");
+    }
+    assert_eq!(level(&idle, "open_connections"), 0, "{idle}");
+    assert!(counter(&idle, "transactions") < UPKEEP, "{idle}");
+
+    // 5 connections: one with 1000 transactions, two that write (the second
+    // after `\c`), one that raises what looks like failed logins, one that
+    // stays open.
+    let load = c.admin_sql(PASSWORD_A, &transactions(1000));
+    assert!(load.ok, "{}", load.stderr);
+    let written = c.admin_sql(
+        PASSWORD_A,
+        "CREATE DATABASE appdb;\n\\c appdb\n\
+         CREATE SCHEMA app; CREATE TABLE app.t AS SELECT g, repeat('x', 1000) AS x FROM generate_series(1, 50000) g;\n\
+         CHECKPOINT;",
+    );
+    // The admin may not checkpoint; what it wrote is enough for the log.
+    assert!(
+        !written.ok && written.stderr.contains("CHECKPOINT"),
+        "{}",
+        written.stderr
+    );
+    let raised = c.admin_sql(
+        PASSWORD_A,
+        "DO $$ BEGIN RAISE EXCEPTION USING ERRCODE = '28P01', MESSAGE = E'no\\n2026-01-01 00:00:00.000 UTC [1] 28P01 FATAL:  made up'; END $$;",
+    );
+    assert!(!raised.ok);
+    // 3 failed logins, and two refusals that are none. Each asks for TLS:
+    // libpq would otherwise try again without it, which the engine refuses too.
+    let psql = format!("/usr/lib/postgresql/{}/bin/psql", major());
+    let refused = |user: &str, password: &str, database: &str| {
+        let env = format!("PGPASSWORD={password}");
+        let to = format!("host=127.0.0.1 sslmode=require user={user} dbname={database}");
+        let out = docker(&["exec", "-e", &env, &c.name, &psql, &to, "-c", "SELECT 1"]);
+        assert!(!out.ok, "{user} came into {database}");
+    };
+    refused("admin", "wrong", "postgres");
+    refused("admin", "wrong", "postgres");
+    refused("nobody", "x", "postgres");
+    refused("admin", PASSWORD_A, "no_such_db");
+    refused("admin", PASSWORD_A, "origin_agent");
+    let held = format!("PGPASSWORD={PASSWORD_A}");
+    let psql = format!("/usr/lib/postgresql/{}/bin/psql", major());
+    let out = docker(&[
+        "exec",
+        "-d",
+        "-e",
+        &held,
+        &c.name,
+        &psql,
+        "-h",
+        "127.0.0.1",
+        "-U",
+        "admin",
+        "-d",
+        "postgres",
+        "-c",
+        "SELECT pg_sleep(600)",
+    ]);
+    assert!(out.ok, "{}", out.stderr);
+
+    let after = db.next();
+    let grew = |name: &str| counter(&after, name) - counter(&idle, name);
+    assert!(
+        (1000..1000 + 3 * UPKEEP).contains(&grew("transactions")),
+        "{idle} {after}"
+    );
+    assert_eq!(counter(&after, "new_connections"), 5, "{after}");
+    assert_eq!(counter(&after, "failed_logins"), 3, "{after}\n{}", c.logs());
+    assert_eq!(level(&after, "open_connections"), 1, "{after}");
+    // 50 MB of rows were written, and their log.
+    assert!(grew("write_bytes") > 50_000_000, "{idle} {after}");
+    assert!(level(&after, "storage_used_bytes") > 0);
+    assert!(counter(&after, "cpu_milliseconds") > 0);
+    // A volume on tmpfs has no device to measure.
+    if std::env::var("ORIGIN_DB_TEST_VOLUME_DIR").is_err() {
+        assert!(counter(&after, "disk_write_bytes") > 0, "{after}");
+        counter(&after, "disk_read_bytes");
+    }
+    assert!(
+        c.logs()
+            .contains("password authentication failed for user \"nobody\"")
+    );
+    let all = db.all();
+    assert_never_falls(&all);
+    assert!(all.iter().all(|m| m["run"] == all[0]["run"]));
+
+    // A flood of failed logins is counted and passed on, and the engine answers.
+    let flood = docker(&[
+        "exec",
+        "-e",
+        "PGPASSWORD=wrong",
+        &c.name,
+        "sh",
+        "-c",
+        &format!(
+            "for i in $(seq 200); do {psql} 'host=127.0.0.1 sslmode=require user=flood dbname=postgres' -c 'SELECT 1' & done; wait"
+        ),
+    ]);
+    assert!(flood.ok, "{}", flood.stderr);
+    let flooded = db.next();
+    let refused = c
+        .logs()
+        .matches("password authentication failed for user \"flood\"")
+        .count() as u64;
+    assert!(refused > 0);
+    assert_eq!(counter(&flooded, "failed_logins"), 3 + refused, "{flooded}");
+
+    // A restart of the agent: a new run, whose counters begin at 0.
+    c.kill();
+    c.start();
+    c.wait_runs(2);
+    let skip = db.all().len();
+    let again = db.next();
+    assert_ne!(again["run"], flooded["run"], "{:?}", &db.all()[skip..]);
+    assert_eq!(counter(&again, "failed_logins"), 0, "{again}");
+    assert_eq!(counter(&again, "new_connections"), 0, "{again}");
+    assert!(counter(&again, "transactions") < UPKEEP, "{again}");
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn no_counter_falls_or_jumps_after_a_dropped_database_or_a_crash() {
+    let db = Reporting::start();
+    let c = &db.c;
+    let start = db.next();
+
+    assert!(c.admin_sql(PASSWORD_A, "CREATE DATABASE doomed").ok);
+    let load = c.sql_as("admin", PASSWORD_A, "doomed", &transactions(500));
+    assert!(load.ok, "{}", load.stderr);
+    let before = db.next();
+    assert!(counter(&before, "transactions") - counter(&start, "transactions") >= 500);
+    assert!(c.admin_sql(PASSWORD_A, "DROP DATABASE doomed").ok);
+    let dropped = db.next();
+    let grew = counter(&dropped, "transactions") - counter(&before, "transactions");
+    assert!(grew < UPKEEP, "{before} {dropped}");
+
+    // A crash inside the engine, which the agent survives. More is done after
+    // it than the statistics held before: its values are above the old ones.
+    let checkpointer =
+        c.superuser_sql("SELECT pid FROM pg_stat_activity WHERE backend_type = 'checkpointer'");
+    assert!(checkpointer.ok, "{}", checkpointer.stderr);
+    let out = docker(&[
+        "exec",
+        &c.name,
+        "sh",
+        "-c",
+        &format!("kill -9 {}", checkpointer.stdout.trim()),
+    ]);
+    assert!(out.ok, "{}", out.stderr);
+    until("the engine to recover", c, || {
+        c.admin_sql(PASSWORD_A, "SELECT 1").ok
+    });
+    let load = c.admin_sql(PASSWORD_A, &transactions(2000));
+    assert!(load.ok, "{}", load.stderr);
+    let after = db.next();
+    assert_eq!(after["run"], start["run"]);
+    let grew = counter(&after, "transactions") - counter(&dropped, "transactions");
+    assert!(
+        (2000..2000 + 3 * UPKEEP).contains(&grew),
+        "{dropped} {after}"
+    );
+    assert_never_falls(&db.all());
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn the_agents_database_is_made_on_an_existing_cluster_and_is_not_the_admins() {
+    let c = started();
+    let owner = || {
+        c.superuser_sql(
+            "SELECT pg_get_userbyid(datdba), has_database_privilege('admin', oid, 'CONNECT') \
+             FROM pg_database WHERE datname = 'origin_agent'",
+        )
+        .stdout
+        .trim()
+        .to_owned()
+    };
+    assert_eq!(owner(), "postgres|f");
+    for refused in [
+        "DROP DATABASE origin_agent",
+        "ALTER DATABASE origin_agent CONNECTION LIMIT 0",
+        "ALTER DATABASE origin_agent OWNER TO admin",
+        "GRANT CONNECT ON DATABASE origin_agent TO admin; \\c origin_agent",
+    ] {
+        let out = c.admin_sql(PASSWORD_A, refused);
+        let granted_nothing = out.stderr.contains("no privileges were granted");
+        assert!(!out.ok || granted_nothing, "{refused}");
+    }
+    assert_eq!(owner(), "postgres|f");
+
+    // A cluster of an earlier version has none: it gets it at its next start.
+    let out = c.superuser_sql("DROP DATABASE origin_agent WITH (FORCE)");
+    assert!(out.ok, "{}", out.stderr);
+    let data = format!("/var/lib/postgresql/{}/data", major());
+    let out = docker(&[
+        "exec",
+        &c.name,
+        "rm",
+        &format!("{data}/origin-agent-database"),
+    ]);
+    assert!(out.ok, "{}", out.stderr);
+    c.stop();
+    c.start();
+    c.wait_runs(2);
+    assert_eq!(owner(), "postgres|f");
+
+    // A database of that name that is not the superuser's is left alone.
+    let out = c.superuser_sql("ALTER DATABASE origin_agent OWNER TO admin");
+    assert!(out.ok, "{}", out.stderr);
+    c.stop();
+    c.start();
+    c.wait_runs(3);
+    assert!(owner().starts_with("admin|"), "{}", owner());
+    assert!(c.logs().contains("is not the agent's"), "{}", c.logs());
+}

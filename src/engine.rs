@@ -3,14 +3,16 @@
 //! One implementation per engine, selected by the image the agent ships in
 //! (`ORIGIN_DB_ENGINE`). PostgreSQL's is `postgres::PostgresEngine`.
 //!
-//! The methods after `serves_certificate` are declared so that the interface is whole; each
+//! The methods after `measure` are declared so that the interface is whole; each
 //! comes with its own issue and answers `NotImplemented` until then.
 
 use crate::certificate::Certificate;
 use crate::error::{Error, Result};
+use crate::measure::EngineReading;
 use crate::scram::ScramVerifier;
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 /// The customer's parameters, in the engine's own names.
 pub type Parameters = BTreeMap<String, String>;
@@ -91,6 +93,9 @@ pub trait Engine {
     fn set_certificate(&mut self, certificate: &Certificate) -> Result<bool>;
     /// Whether the engine serves `certificate`; `None` when it cannot be asked.
     fn serves_certificate(&mut self, certificate: &Certificate) -> Option<bool>;
+    /// The engine's counters, each source apart, and the customer's open
+    /// connections, read within `timeout`.
+    fn measure(&mut self, timeout: Duration) -> Result<EngineReading>;
 
     fn configure_replication(&mut self, _role: ReplicationRole) -> Result<()> {
         Err(Error::NotImplemented("configure_replication"))
@@ -109,8 +114,5 @@ pub trait Engine {
     }
     fn upgrade_major(&mut self) -> Result<()> {
         Err(Error::NotImplemented("upgrade_major"))
-    }
-    fn metrics(&mut self) -> Result<BTreeMap<String, f64>> {
-        Err(Error::NotImplemented("metrics"))
     }
 }

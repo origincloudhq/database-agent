@@ -7,6 +7,7 @@ use authority::{Authority, answer_with};
 use origin_database_agent::certificate::{Certificate, Served, probe};
 use origin_database_agent::config::ServiceConfig;
 use origin_database_agent::engine::RunState;
+use origin_database_agent::measure::{Counter, Level, Measurements};
 use origin_database_agent::service::{self, Certifier, Client, Details, Handle, Source, Timings};
 use origin_database_agent::time::parse_utc;
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -266,6 +267,7 @@ fn quick() -> Timings {
         backoff_first: Duration::from_millis(100),
         backoff_max: Duration::from_millis(400),
         change_gap: Duration::ZERO,
+        measure_lead: Duration::from_millis(100),
     }
 }
 
@@ -913,4 +915,97 @@ fn a_probe_tells_which_certificate_is_served() {
         .local_addr()
         .unwrap();
     assert_eq!(ask(gone), Served::Unknown);
+}
+
+/// A running engine with something measured, each time it was asked for.
+struct Measured {
+    engine: Engine,
+    asked: u64,
+    version: Option<String>,
+}
+
+impl Source for Measured {
+    fn state(&mut self) -> RunState {
+        self.engine.state()
+    }
+    fn details(&mut self) -> Details {
+        let mut details = self.engine.details();
+        if let Some(version) = &self.version {
+            details.version = Some(version.clone());
+        }
+        details
+    }
+    fn request_measurements(&mut self) {
+        self.asked += 1;
+    }
+    fn take_measurements(&mut self) -> Option<Measurements> {
+        (std::mem::take(&mut self.asked) > 0).then(|| Measurements {
+            run: "c2a7e0b4-6d15-4f0a-8a3e-71f9d2b85c36".into(),
+            counters: [(Counter::Transactions, 5), (Counter::CpuMilliseconds, 7)].into(),
+            levels: [(Level::OpenConnections, 2)].into(),
+        })
+    }
+}
+
+fn measured(services: &Services, engine: &Engine, version: Option<String>) -> Handle {
+    let handle = service::spawn(
+        client(services, Duration::from_secs(5)),
+        Box::new(Measured {
+            engine: engine.clone(),
+            asked: 0,
+            version,
+        }),
+        ("postgresql".into(), 18),
+        Arc::default(),
+        quick(),
+        Box::new(|_| {}),
+    );
+    handle.set_certificate(Some(VALID_UNTIL));
+    handle
+}
+
+#[test]
+fn a_report_holds_what_was_measured_and_of_a_stopped_engine_the_nodes_alone() {
+    let services = services();
+    let engine = Engine::running();
+    let handle = measured(&services, &engine, None);
+    let with = |state: &str| {
+        services
+            .stub
+            .reports()
+            .into_iter()
+            .find(|r| r["state"] == state && r.get("measurements").is_some())
+    };
+    wait("measurements", || with("running").is_some());
+    assert_eq!(
+        with("running").unwrap()["measurements"],
+        json!({"run": "c2a7e0b4-6d15-4f0a-8a3e-71f9d2b85c36",
+               "counters": {"transactions": 5, "cpu_milliseconds": 7},
+               "levels": {"open_connections": 2}})
+    );
+    engine.set(RunState::Starting);
+    wait("measurements of the node", || with("starting").is_some());
+    assert_eq!(
+        with("starting").unwrap()["measurements"],
+        json!({"run": "c2a7e0b4-6d15-4f0a-8a3e-71f9d2b85c36",
+               "counters": {"cpu_milliseconds": 7}})
+    );
+    handle.finish(Duration::from_secs(5));
+}
+
+#[test]
+fn a_report_that_measurements_would_make_too_large_is_sent_without_them() {
+    let services = services();
+    // A version that leaves room for the rest of a report, and not for measurements.
+    let version = format!("18.{}", "1".repeat(16_150));
+    let handle = measured(&services, &Engine::running(), Some(version.clone()));
+    wait("reports", || services.stub.reports().len() >= 3);
+    for request in services.stub.requests("POST /v1/agent/reports") {
+        assert!(request.body.len() <= 16 * 1024);
+    }
+    for report in services.stub.reports() {
+        assert_eq!(report["engine_minor_version"], version.as_str());
+        assert_eq!(report.get("measurements"), None);
+    }
+    handle.finish(Duration::from_secs(5));
 }

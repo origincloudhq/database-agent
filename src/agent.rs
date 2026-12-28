@@ -11,6 +11,7 @@ use crate::engine::{ApplyOutcome, Engine, Parameters, RunState};
 use crate::error::{Error, Result};
 use crate::instance::Instance;
 use crate::log;
+use crate::measure::{Measurements, Sampler};
 use crate::postgres::PostgresEngine;
 use crate::proc;
 use crate::scram::ScramVerifier;
@@ -19,7 +20,7 @@ use crate::settings::Settings;
 use crate::signals::Signals;
 use crate::walg;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use admin::AdminPassword;
@@ -59,7 +60,7 @@ pub fn run(settings: &Settings, signals: &Signals) -> Result<i32> {
     let config = Config::load(&settings.config_path)?;
     let admin = config.admin_hash()?;
     let mut engine = select_engine(settings, &config, signals.stop_flag())?;
-    let mut service = Service::start(settings, &config, signals)?;
+    let mut service = Service::start(settings, &config, signals, engine.failed_logins())?;
     if service.is_some() && !config.parameters.is_empty() {
         log::info("the parameters come from the database service: the file's are not read");
     }
@@ -130,7 +131,14 @@ fn run_engine(
         Ok(())
     })();
     match started {
-        Ok(()) => log::info("the engine runs"),
+        Ok(()) => {
+            log::info("the engine runs");
+            // What the agent does in the engine at its start is done: the run's
+            // counting of the engine begins.
+            if let Some(service) = service {
+                service.engine_ready.store(true, Ordering::SeqCst);
+            }
+        }
         Err(Error::Interrupted) => return finish(engine),
         Err(e) => {
             // Stop what is running, so that the exit leaves a clean cluster.
@@ -179,6 +187,8 @@ struct Service {
     handle: Handle,
     admin: AdminPassword,
     certificate: ServedCertificate,
+    /// Set when the engine can be measured.
+    engine_ready: Arc<AtomicBool>,
     engine: String,
     major: String,
     seen: u64,
@@ -189,15 +199,30 @@ struct Service {
 }
 
 impl Service {
-    fn start(settings: &Settings, config: &Config, signals: &Signals) -> Result<Option<Self>> {
+    fn start(
+        settings: &Settings,
+        config: &Config,
+        signals: &Signals,
+        failed_logins: Arc<AtomicU64>,
+    ) -> Result<Option<Self>> {
         let Some(service) = &config.service else {
             return Ok(None);
         };
         let client = Client::new(service, REQUEST_TIMEOUT)?;
+        let engine_ready = Arc::new(AtomicBool::new(false));
+        let mut measured = select_engine(settings, config, Arc::default())?;
+        let sampler = Sampler::start(
+            settings.data_root.clone(),
+            Box::new(move |timeout| measured.measure(timeout)),
+            engine_ready.clone(),
+            failed_logins,
+        )
+        .map_err(Error::io("start measuring"))?;
         // An engine of the reporter's own: it only asks, while this one starts or stops.
         let source = Observer {
             engine: select_engine(settings, config, Arc::default())?,
             version: None,
+            sampler,
         };
         let certificate = ServedCertificate::start(
             Client::new(service, REQUEST_TIMEOUT)?,
@@ -216,6 +241,7 @@ impl Service {
             handle,
             admin,
             certificate,
+            engine_ready,
             engine: settings.engine.clone(),
             major: settings.major.to_string(),
             seen: 0,
@@ -288,9 +314,18 @@ struct Observer {
     engine: PostgresEngine,
     /// The last version the engine gave.
     version: Option<String>,
+    sampler: Sampler,
 }
 
 impl Source for Observer {
+    fn request_measurements(&mut self) {
+        self.sampler.request();
+    }
+
+    fn take_measurements(&mut self) -> Option<Measurements> {
+        self.sampler.take()
+    }
+
     fn state(&mut self) -> RunState {
         self.engine.run_state().unwrap_or(RunState::Stopped)
     }
