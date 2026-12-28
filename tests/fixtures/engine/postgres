@@ -1,0 +1,13 @@
+#!/bin/sh
+# A postmaster for the agent's unit tests. $HOME is the volume. `fail` holds one
+# line per start that is to fail: its message.
+cd "$HOME" || exit 1
+grep -h '^ssl = ' "$2/conf.d/30-tls.conf" >>starts
+if [ -s fail ]; then
+    message=$(head -n 1 fail)
+    sed -i 1d fail
+    echo "2027-01-01 00:00:00.000 UTC [1] FATAL:  $message" >&2
+    exit 1
+fi
+touch ready
+exec sleep 30

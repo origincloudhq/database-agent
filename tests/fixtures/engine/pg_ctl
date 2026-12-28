@@ -1,0 +1,7 @@
+#!/bin/sh
+# `reloads` counts them; with `reload-fails` each of them fails.
+cd "$HOME" || exit 1
+if [ "$1" = reload ]; then
+    echo reload >>reloads
+    test ! -e reload-fails || exit 1
+fi

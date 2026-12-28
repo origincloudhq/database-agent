@@ -1,0 +1,98 @@
+//! The engine's log on its way to the agent's standard error. The agent reads
+//! it for one thing: whether a start failed on the certificate or its key.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::Duration;
+
+/// How long the rest of a stopped engine's log is waited for.
+const DRAIN: Duration = Duration::from_secs(2);
+/// A longer line is passed on in pieces.
+const LINE: u64 = 64 * 1024;
+/// How the messages begin with which PostgreSQL gives up on loading them.
+const REFUSALS: &[&str] = &[
+    "could not load server certificate file",
+    "could not load private key file",
+    "could not access private key file",
+    "private key file \"",
+    "check of private key failed",
+];
+
+pub struct Output {
+    refused: Arc<AtomicBool>,
+    /// Disconnected once the log has ended.
+    ended: Receiver<()>,
+}
+
+impl Output {
+    /// Passes `log` on until it ends.
+    pub fn forward(log: impl Read + Send + 'static) -> Self {
+        let refused = Arc::new(AtomicBool::new(false));
+        let said = refused.clone();
+        let (end, ended) = mpsc::channel::<()>();
+        thread::spawn(move || {
+            let _end = end;
+            let mut log = BufReader::new(log);
+            let mut line = Vec::new();
+            while (&mut log)
+                .take(LINE)
+                .read_until(b'\n', &mut line)
+                .is_ok_and(|read| read > 0)
+            {
+                if refuses_certificate(&String::from_utf8_lossy(&line)) {
+                    said.store(true, Ordering::SeqCst);
+                }
+                // The log is read to its end also when it cannot be written:
+                // an engine must not wait for that.
+                let _ = std::io::stderr().write_all(&line);
+                line.clear();
+            }
+        });
+        Self { refused, ended }
+    }
+
+    /// Waits for what an exited engine has still to say.
+    pub fn drain(&self) {
+        let _ = self.ended.recv_timeout(DRAIN);
+    }
+
+    /// Whether the engine said that it cannot load the certificate or its key.
+    pub fn certificate_refused(&self) -> bool {
+        self.refused.load(Ordering::SeqCst)
+    }
+}
+
+fn refuses_certificate(line: &str) -> bool {
+    line.split_once("FATAL:").is_some_and(|(_, message)| {
+        let message = message.trim_start();
+        REFUSALS.iter().any(|r| message.starts_with(r))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_certificate_or_key_that_cannot_be_loaded_is_a_refusal() {
+        let line = |message: &str| format!("2027-01-01 00:00:00.000 UTC [1] {message}\n");
+        for refusal in [
+            r#"FATAL:  could not load server certificate file "/x": bad base64 decode"#,
+            r#"FATAL:  could not load private key file "/x": key values mismatch"#,
+            r#"FATAL:  private key file "/x" has group or world access"#,
+            "FATAL:  check of private key failed: key values mismatch",
+        ] {
+            assert!(refuses_certificate(&line(refusal)), "{refusal}");
+        }
+        for other in [
+            "FATAL:  could not map anonymous shared memory: Cannot allocate memory",
+            r#"FATAL:  database "private key file" does not exist"#,
+            r#"LOG:  could not load server certificate file "/x""#,
+        ] {
+            assert!(!refuses_certificate(&line(other)), "{other}");
+        }
+    }
+}

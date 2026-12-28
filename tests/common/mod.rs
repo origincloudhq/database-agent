@@ -531,7 +531,7 @@ pub fn self_signed() -> String {
 }
 
 pub fn certificate_file(key: &str, chain: &str) -> String {
-    Certificate::new(key, chain, VALID_UNTIL, VALID_UNTIL)
+    Certificate::new(key, chain, VALID_UNTIL)
         .unwrap()
         .text()
         .to_owned()
@@ -666,6 +666,13 @@ impl Stub {
         self.certify(skip, |body| {
             authority.answer(body, VALID_UNTIL, VALID_UNTIL)
         });
+    }
+
+    /// Runs a Python `script` next to the stub, on the agent's network.
+    pub fn python(&self, script: &str, args: &[&str]) -> Output {
+        let mut full = vec!["exec", &self.name, "python", "-c", script];
+        full.extend_from_slice(args);
+        docker(&full)
     }
 
     /// The service goes away.

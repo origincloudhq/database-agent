@@ -3,11 +3,12 @@
 
 mod authority;
 
-use authority::Authority;
+use authority::{Authority, answer_with};
 use origin_database_agent::certificate::{Certificate, Served, probe};
 use origin_database_agent::config::ServiceConfig;
 use origin_database_agent::engine::RunState;
 use origin_database_agent::service::{self, Certifier, Client, Details, Handle, Source, Timings};
+use origin_database_agent::time::parse_utc;
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -16,7 +17,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const SECRET_VALUE: &str = "value-that-stays-secret";
 const VERIFIER: &str = "verifier-secret";
@@ -751,6 +752,7 @@ fn a_certificate_is_asked_for_at_once_and_again_from_renew_after_on_with_a_new_k
     let services = services();
     services.stub.script.lock().unwrap().renew_after = Some("2001-01-01T00:00:00Z");
     let log = Arc::default();
+    let asked = SystemTime::now();
     let certifier = certifier(&services, &log);
     let first = taken(&certifier);
     assert_eq!(first.expires_at(), VALID_UNTIL);
@@ -758,7 +760,9 @@ fn a_certificate_is_asked_for_at_once_and_again_from_renew_after_on_with_a_new_k
     thread::sleep(Duration::from_millis(600));
     assert_eq!(signing_requests(&services).len(), 1);
 
-    certifier.accepted(first.renew_after());
+    // However far back the service's renew_after lies.
+    assert!(first.renew_after() >= asked + Duration::from_secs(240));
+    certifier.accepted(SystemTime::now());
     let second = taken(&certifier);
     assert_ne!(first.leaf(), second.leaf());
     let requests = signing_requests(&services);
@@ -821,6 +825,53 @@ fn a_certificate_that_cannot_be_had_is_tried_again_and_logged_once() {
         assert!(log.contains(said), "{said}: {log}");
     }
     assert!(!log.contains("secret") && !log.contains("PRIVATE"), "{log}");
+}
+
+#[test]
+fn the_expiry_is_the_certificates_and_not_the_services() {
+    let services = services();
+    let signed = Authority::default();
+    let request = origin_database_agent::certificate::Request::generate().unwrap();
+    let not_after = parse_utc(VALID_UNTIL).unwrap();
+    let chain = signed.sign(&request.request, not_after);
+    // As the certifier takes the service's answer, whose `expires_at` differs.
+    let answer = answer_with(&chain, VALID_UNTIL, "2001-01-01T00:00:00Z");
+    services
+        .stub
+        .script
+        .lock()
+        .unwrap()
+        .certificates
+        .push_back(reply(200, answer));
+    let issued = client(&services, Duration::from_secs(5))
+        .certificate(&request.request)
+        .unwrap();
+    let certificate = Certificate::issued(
+        &request.key,
+        &issued.certificate_chain,
+        &issued.renew_after,
+        SystemTime::now(),
+    )
+    .unwrap();
+    assert_eq!(certificate.expires_at(), VALID_UNTIL);
+}
+
+#[test]
+fn a_stored_certificate_near_its_expiry_is_renewed_at_once() {
+    let services = services();
+    let request = origin_database_agent::certificate::Request::generate().unwrap();
+    let chain = Authority::default().sign(
+        &request.request,
+        SystemTime::now() + Duration::from_secs(3600),
+    );
+    let stored = Certificate::new(&request.key, &chain, VALID_UNTIL).unwrap();
+    let certifier = service::spawn_certifier(
+        client(&services, Duration::from_secs(5)),
+        Some(stored.renew_after()),
+        quick(),
+        Box::new(|_| {}),
+    );
+    assert_ne!(taken(&certifier).leaf(), stored.leaf());
 }
 
 /// A server that speaks as much of PostgreSQL's protocol as a probe.
