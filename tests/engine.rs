@@ -1712,3 +1712,274 @@ fn failed_logins_while_the_engine_is_set_up_are_in_no_counter() {
     let after = db.next();
     assert!(counter(&after, "failed_logins") > 0, "{after}");
 }
+
+/// The bucket of the tests' database, which no log and no report may name.
+const BUCKET: &str = "bucket-that-stays-secret";
+
+impl Reporting {
+    /// The desired state with the backup location at `endpoint`.
+    fn locate(&self, endpoint: &str, bucket: &str) {
+        self.stub.desire(&format!(
+            r#"{{"engine":"postgresql","engine_version":"{}","parameters":{{}},"backup_location":{{"endpoint":"{endpoint}","region":"r1","bucket":"{bucket}"}}}}"#,
+            major()
+        ));
+    }
+
+    /// The `archive` of the last report.
+    fn archive(&self) -> Option<Value> {
+        let report = self.stub.reports().pop()?;
+        serde_json::from_str::<Value>(&report)
+            .unwrap()
+            .get("archive")
+            .cloned()
+    }
+
+    fn wait_archive(&self, what: &str, holds: impl Fn(&Value) -> bool) -> Value {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(150);
+        loop {
+            if let Some(archive) = self.archive().filter(&holds) {
+                return archive;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no report of {what}: {:?}\n{:?}\n{}",
+                self.stub.reports().pop(),
+                self.stub.storage_requests(),
+                self.c.logs()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    }
+
+    /// The segments uploaded so far.
+    fn uploads(&self) -> usize {
+        self.stub
+            .storage_requests()
+            .iter()
+            .filter(|r| {
+                r.starts_with(&format!("PUT /{BUCKET}/log/wal_005/")) && r.ends_with(" 200")
+            })
+            .count()
+    }
+
+    /// Neither the bucket nor a credential is said anywhere.
+    fn assert_says_no_secret(&self) {
+        let said = format!("{}{}", self.c.logs(), self.stub.reports().join("\n"));
+        for secret in [
+            BUCKET,
+            "STUBACCESSKEYID",
+            "stub-secret-key",
+            "stub-session-token",
+        ] {
+            assert!(!said.contains(secret), "{secret} is said:\n{said}");
+        }
+    }
+}
+
+const STORAGE: &str = "https://stub:9000";
+
+fn all_archived(a: &Value) -> bool {
+    a["backlog_bytes"] == 0 && a.get("reason").is_none() && a.get("restorable_until").is_some()
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn the_log_is_archived_from_the_location_on_and_the_location_stays() {
+    let db = Reporting::start();
+    let c = &db.c;
+    db.next();
+    assert_eq!(db.archive(), None);
+    assert!(db.stub.storage_requests().is_empty());
+    let started = c.superuser_sql("SELECT pg_postmaster_start_time()").stdout;
+
+    db.locate(STORAGE, BUCKET);
+    db.wait_archive("an archived log", all_archived);
+    assert_eq!(
+        c.superuser_sql("SELECT pg_postmaster_start_time()").stdout,
+        started
+    );
+    // Nothing is written: a segment is closed all the same.
+    let (first, closed) = (db.uploads(), std::time::Instant::now());
+    until("another segment", c, || db.uploads() > first);
+    assert!(closed.elapsed() < std::time::Duration::from_secs(70));
+
+    // Another bucket is not used.
+    db.locate(STORAGE, "another-bucket");
+    db.wait_archive("another bucket", |a| a["reason"] == "location_changed");
+    let before = db.uploads();
+    assert!(
+        c.superuser_sql("CREATE TABLE t (i int); SELECT pg_switch_wal()")
+            .ok
+    );
+    until("an upload to the first bucket", c, || db.uploads() > before);
+    assert!(
+        !db.stub
+            .storage_requests()
+            .iter()
+            .any(|r| r.contains("another-bucket"))
+    );
+
+    // Without the field, and after a restart, the location is the one kept.
+    db.stub.desire(&format!(
+        r#"{{"engine":"postgresql","engine_version":"{}","parameters":{{}}}}"#,
+        major()
+    ));
+    db.wait_archive("no other bucket", all_archived);
+    c.stop();
+    let before = db.uploads();
+    c.start();
+    c.wait_runs(2);
+    until("an upload after the restart", c, || db.uploads() > before);
+    db.wait_archive("an archived log", all_archived);
+    assert!(
+        !db.stub
+            .storage_requests()
+            .iter()
+            .any(|r| r.starts_with("DELETE"))
+    );
+    db.assert_says_no_secret();
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn storage_that_refuses_is_away_or_hangs_holds_up_neither_commits_reports_nor_a_stop() {
+    let db = Reporting::launch(&[("ORIGIN_DB_WALG_SEGMENT_TIMEOUT_SECS", "10")]);
+    let c = &db.c;
+    db.next();
+    db.stub.storage("refuse");
+    db.locate(STORAGE, BUCKET);
+    let waits =
+        |a: &Value| a["backlog_bytes"].as_u64() > Some(0) && a.get("backlog_since").is_some();
+    db.wait_archive("a refusal", |a| {
+        a["reason"] == "storage_refused" && waits(a)
+    });
+    assert!(
+        c.superuser_sql("CREATE TABLE t (i int); SELECT pg_switch_wal()")
+            .ok
+    );
+
+    // An endpoint may change: to one that does not answer.
+    db.locate("https://stub:9", BUCKET);
+    db.wait_archive("an endpoint that is away", |a| {
+        a["reason"] == "storage_unreachable" && waits(a)
+    });
+
+    db.locate(STORAGE, BUCKET);
+    db.stub.storage("");
+    db.wait_archive("an archived log", all_archived);
+
+    db.stub.storage("hang");
+    let insert = "INSERT INTO t VALUES (1); SELECT pg_switch_wal()";
+    let timed = std::time::Instant::now();
+    assert!(c.superuser_sql(insert).ok);
+    assert!(timed.elapsed() < std::time::Duration::from_secs(10));
+    let reports = db.stub.reports().len();
+    db.wait_archive("storage that hangs", |a| {
+        a["reason"] == "storage_unreachable"
+    });
+    assert!(db.stub.reports().len() > reports);
+
+    // A push that hangs when the stop comes is ended for it.
+    let pushing = || docker(&["top", &c.name]).stdout.contains("wal-g wal-push");
+    until("a push", c, pushing);
+    let took = c.stop();
+    assert!(took < std::time::Duration::from_secs(30), "{took:?}");
+    assert_eq!(c.exit_code(), 0, "{}", c.logs());
+    assert!(
+        c.logs().contains("the engine shut down cleanly"),
+        "{}",
+        c.logs()
+    );
+
+    // What waited is archived once storage works again.
+    db.stub.storage("");
+    c.start();
+    c.wait_runs(2);
+    db.wait_archive("an archived log", all_archived);
+    db.assert_says_no_secret();
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn a_segment_is_never_overwritten_by_one_with_other_content() {
+    let db = Reporting::start();
+    let c = &db.c;
+    db.next();
+    db.locate(STORAGE, BUCKET);
+    db.wait_archive("an archived log", all_archived);
+
+    // Under the name of the segment the log is in: another one's content.
+    let name = c
+        .superuser_sql("SELECT pg_walfile_name(pg_current_wal_insert_lsn())")
+        .stdout;
+    let taken = db.stub.python(
+        "import os, shutil, sys\n\
+         d = '/tmp/s3/' + sys.argv[1] + '/'\n\
+         other = sorted(n for n in os.listdir(d) if n.startswith('log%2Fwal_005%2F'))[0]\n\
+         shutil.copy(d + other, d + 'log%2Fwal_005%2F' + sys.argv[2] + '.lz4')",
+        &[BUCKET, name.trim()],
+    );
+    assert!(taken.ok, "{}", taken.stderr);
+    assert!(
+        c.superuser_sql("CREATE TABLE t (i int); SELECT pg_switch_wal()")
+            .ok
+    );
+    db.wait_archive("a conflict", |a| {
+        a["reason"] == "log_conflict" && a["backlog_bytes"].as_u64() > Some(0)
+    });
+    assert!(c.superuser_sql("INSERT INTO t VALUES (1)").ok);
+    let overwrote = db
+        .stub
+        .storage_requests()
+        .iter()
+        .filter(|r| r.starts_with("PUT ") && r.contains(name.trim()))
+        .count();
+    assert_eq!(overwrote, 0);
+    db.assert_says_no_secret();
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn a_database_whose_data_is_missing_gets_no_empty_one() {
+    let stub = Stub::start();
+    stub.storage("refuse");
+    let db = Reporting {
+        c: Container::launch(
+            &Options {
+                config: r#"{"service":{"endpoint":"https://stub:8443","metadata_endpoint":"http://stub:8080"}}"#,
+                env: &[],
+            },
+            &stub.agent_args(),
+            Some(&self_signed()),
+        ),
+        stub,
+    };
+    let made = db.stub.python(
+        "import os, sys\n\
+         d = '/tmp/s3/' + sys.argv[1]\n\
+         os.makedirs(d)\n\
+         open(d + '/log%2Fwal_005%2F000000010000000000000001.lz4', 'w').close()",
+        &[BUCKET],
+    );
+    assert!(made.ok, "{}", made.stderr);
+    db.locate(STORAGE, BUCKET);
+    let c = &db.c;
+    let data = format!("/var/lib/postgresql/{}/data", major());
+    let has_data = || docker(&["exec", &c.name, "test", "-e", &data]).ok;
+
+    // While it cannot be listed, it waits.
+    db.wait_archive("a listing that is refused", |a| {
+        a["reason"] == "storage_refused"
+    });
+    assert!(!has_data());
+
+    db.stub.storage("");
+    db.wait_archive("missing data", |a| a["reason"] == "data_missing");
+    let last = db.stub.reports().pop().unwrap();
+    assert!(last.contains(r#""state":"stopped""#), "{last}");
+    assert!(!has_data());
+    assert!(!c.logs().contains("step=initdb"), "{}", c.logs());
+    assert!(c.stop() < std::time::Duration::from_secs(10));
+    assert_eq!(c.exit_code(), 0, "{}", c.logs());
+    db.assert_says_no_secret();
+}

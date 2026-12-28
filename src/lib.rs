@@ -2,11 +2,13 @@
 //! inside its container. See the README.
 
 pub mod agent;
+pub mod backup;
 pub mod certificate;
 pub mod config;
 pub mod crypto;
 pub mod engine;
 pub mod error;
+pub mod files;
 pub mod instance;
 pub mod log;
 pub mod measure;

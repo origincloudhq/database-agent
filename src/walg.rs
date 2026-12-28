@@ -1,12 +1,16 @@
 //! WAL-G, the backup tool. Every call is bounded and its failure reported: left
-//! alone, WAL-G retries without a word where it cannot reach its storage.
+//! alone, WAL-G retries without a word where it cannot reach its storage. A call
+//! leaves no process behind.
 
-use crate::config::BackupConfig;
+use crate::backup::{Location, Reason};
+use crate::config::{BackupConfig, Config};
 use crate::error::{Error, Result};
 use crate::proc;
 use crate::settings::Settings;
+use std::fmt;
 use std::fs;
 use std::process::Command;
+use std::time::Instant;
 
 /// The object the start-up check uploads, under the backup location.
 const CHECK_OBJECT: &str = "origin-database-agent/start-up-check";
@@ -23,7 +27,134 @@ pub fn check(settings: &Settings, backup: &BackupConfig) -> Result<()> {
     run(settings, backup, cmd)
 }
 
-/// WAL-G with the backup's settings and nothing else of the agent's environment.
+/// A failed call at the backup location. It holds nothing of WAL-G's text,
+/// which names the bucket.
+#[derive(Debug)]
+pub struct Failure {
+    pub reason: Reason,
+    /// What the log says beside the reason.
+    detail: String,
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} ({})", self.reason, self.detail)
+    }
+}
+
+/// Archives the segment or history file `file` under `log/`. One that is there
+/// with the same content counts as archived; one with other content is never
+/// overwritten.
+pub fn push_segment(
+    settings: &Settings,
+    config: &Config,
+    location: &Location,
+    file: &str,
+    deadline: &mut dyn FnMut() -> Instant,
+) -> std::result::Result<(), Failure> {
+    let mut cmd = log_command(settings, config, location);
+    cmd.args(["wal-push", file]);
+    call(cmd, deadline).map(drop)
+}
+
+/// Whether `log/` holds anything.
+pub fn log_holds_something(
+    settings: &Settings,
+    config: &Config,
+    location: &Location,
+    deadline: &mut dyn FnMut() -> Instant,
+) -> std::result::Result<bool, Failure> {
+    let mut cmd = log_command(settings, config, location);
+    cmd.args(["st", "ls"]);
+    // A heading, then a line for each object and directory.
+    call(cmd, deadline).map(|listing| {
+        listing
+            .lines()
+            .any(|line| line.starts_with("obj ") || line.starts_with("dir "))
+    })
+}
+
+/// WAL-G at the location's `log/`. It gets no credential: it asks the metadata
+/// service for the instance's own.
+fn log_command(settings: &Settings, config: &Config, location: &Location) -> Command {
+    let mut cmd = bare_command(settings);
+    cmd.env("WALG_S3_PREFIX", format!("s3://{}/log", location.bucket))
+        .env("AWS_ENDPOINT", &location.endpoint)
+        .env("AWS_REGION", &location.region)
+        .env("AWS_S3_FORCE_PATH_STYLE", "true")
+        // Object storage that is S3's in the rest need not take the SDK's
+        // checksums, which change what is uploaded.
+        .env("AWS_REQUEST_CHECKSUM_CALCULATION", "when_required")
+        .env("AWS_RESPONSE_CHECKSUM_VALIDATION", "when_required")
+        // Little of the bounded time goes into repeats: the failure says why.
+        .env("S3_MAX_RETRIES", "2")
+        .env("WALG_PREVENT_WAL_OVERWRITE", "true")
+        // Only the file the engine asks for: its own marks say what is
+        // archived.
+        .env("WALG_UPLOAD_CONCURRENCY", "1")
+        .env("TOTAL_BG_UPLOADED_LIMIT", "0");
+    if let Some(service) = &config.service {
+        cmd.env(
+            "AWS_EC2_METADATA_SERVICE_ENDPOINT",
+            &service.metadata_endpoint,
+        );
+    }
+    // The trusted certificates, where they are not the system's.
+    if let Some(file) = std::env::var_os("SSL_CERT_FILE") {
+        cmd.env("SSL_CERT_FILE", file);
+    }
+    cmd
+}
+
+/// Runs a call at the location and returns what it printed.
+fn call(
+    cmd: Command,
+    deadline: &mut dyn FnMut() -> Instant,
+) -> std::result::Result<String, Failure> {
+    let failure = |reason, detail: String| Failure { reason, detail };
+    match proc::run_group(cmd, deadline) {
+        Ok(Some(out)) if out.status.success() => Ok(out.stdout),
+        Ok(Some(out)) => Err(failure(
+            reason_of(&out.stderr),
+            format!("wal-g ended with {}", out.status),
+        )),
+        Ok(None) => Err(failure(
+            Reason::StorageUnreachable,
+            "wal-g did not finish in time".into(),
+        )),
+        Err(e) => Err(failure(Reason::Internal, e.to_string())),
+    }
+}
+
+/// What WAL-G's message says went wrong.
+fn reason_of(stderr: &str) -> Reason {
+    let says = |texts: &[&str]| texts.iter().any(|text| stderr.contains(text));
+    if says(&["already archived, contents differ"]) {
+        Reason::LogConflict
+    } else if says(&[
+        "StatusCode: 403",
+        // The metadata service gave none.
+        "failed to refresh cached credentials",
+        "get credentials",
+    ]) {
+        Reason::StorageRefused
+    } else if says(&["request send failed", "StatusCode: 0", "StatusCode: 5"]) {
+        Reason::StorageUnreachable
+    } else {
+        Reason::Internal
+    }
+}
+
+/// WAL-G and nothing of the agent's environment.
+fn bare_command(settings: &Settings) -> Command {
+    let mut cmd = Command::new(&settings.walg);
+    cmd.env_clear()
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env("HOME", &settings.data_root);
+    cmd
+}
+
+/// WAL-G with the configuration file's backup settings.
 fn command(settings: &Settings, backup: &BackupConfig) -> Result<Command> {
     let prefix = if backup.location.starts_with("s3://") {
         "WALG_S3_PREFIX"
@@ -34,10 +165,8 @@ fn command(settings: &Settings, backup: &BackupConfig) -> Result<Command> {
             "the backup location is neither an s3:// URL nor an absolute path".into(),
         ));
     };
-    let mut cmd = Command::new(&settings.walg);
-    cmd.env_clear()
-        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-        .env("HOME", &settings.data_root)
+    let mut cmd = bare_command(settings);
+    cmd
         // A backup's sessions are in the agent's database, so that they are in
         // none of the customer's counts.
         .env("PGDATABASE", crate::postgres::AGENT_DATABASE)
@@ -47,7 +176,13 @@ fn command(settings: &Settings, backup: &BackupConfig) -> Result<Command> {
 }
 
 fn run(settings: &Settings, backup: &BackupConfig, cmd: Command) -> Result<()> {
-    let out = proc::run(cmd, None, settings.walg_timeout)?;
+    let deadline = Instant::now() + settings.walg_timeout;
+    let Some(out) = proc::run_group(cmd, &mut || deadline)? else {
+        return Err(Error::Engine(format!(
+            "wal-g did not finish within {}s",
+            settings.walg_timeout.as_secs()
+        )));
+    };
     if out.status.success() {
         return Ok(());
     }
@@ -99,6 +234,7 @@ mod tests {
             stop_grace: Duration::from_secs(25),
             walg,
             walg_timeout: Duration::from_secs(1),
+            walg_segment_timeout: Duration::from_secs(1),
         }
     }
 
@@ -143,6 +279,32 @@ mod tests {
         assert!(e.contains("ERROR: s3://bucket refused .."), "{e}");
         assert!(!e.contains("hunter2"));
         assert!(!format!("{:?}", backup("s3://bucket")).contains("hunter2"));
+    }
+
+    #[test]
+    fn a_failure_at_the_location_has_a_reason() {
+        for (message, reason) in [
+            (
+                "WAL file 'pg_wal/1' already archived, contents differ, unable to overwrite",
+                Reason::LogConflict,
+            ),
+            (
+                "https response error StatusCode: 403, api error AccessDenied",
+                Reason::StorageRefused,
+            ),
+            (
+                "get identity: get credentials: failed to refresh cached credentials, StatusCode: 0",
+                Reason::StorageRefused,
+            ),
+            (
+                "StatusCode: 0, request send failed, dial tcp: connection refused",
+                Reason::StorageUnreachable,
+            ),
+            ("StatusCode: 503", Reason::StorageUnreachable),
+            ("lz4: bad magic number", Reason::Internal),
+        ] {
+            assert_eq!(reason_of(message), reason, "{message}");
+        }
     }
 
     #[test]

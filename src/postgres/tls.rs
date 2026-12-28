@@ -4,9 +4,10 @@
 //! connection without TLS, so before the first certificate there is none.
 
 use super::PostgresEngine;
-use super::{files, params};
+use super::params;
 use crate::certificate::{self, Certificate, Served};
 use crate::error::{Error, Result};
+use crate::files;
 use crate::log;
 use std::fs;
 use std::io::ErrorKind;

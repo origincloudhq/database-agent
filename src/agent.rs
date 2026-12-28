@@ -1,11 +1,13 @@
 //! The agent as the container's process 1: starts the engine, keeps it
 //! running, and stops it on `SIGTERM`. With a database service configured, the
 //! customer's parameters and the administrator's password are what that service
-//! says, and the certificate the engine serves is one it signed.
+//! says, and the certificate the engine serves is one it signed. That service
+//! also says where the log is archived to.
 
 mod admin;
 mod certificate;
 
+use crate::backup::{self, Archive, ArchiveReport};
 use crate::config::Config;
 use crate::engine::{ApplyOutcome, Engine, Parameters, RunState};
 use crate::error::{Error, Result};
@@ -21,10 +23,13 @@ use crate::signals::Signals;
 use crate::walg;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use admin::AdminPassword;
 use certificate::ServedCertificate;
+
+/// The longest wait between two tries to list the archive.
+const LIST_RETRY_MAX: Duration = Duration::from_secs(30);
 
 /// How long one request to the database service may take.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -60,12 +65,27 @@ pub fn run(settings: &Settings, signals: &Signals) -> Result<i32> {
     let config = Config::load(&settings.config_path)?;
     let admin = config.admin_hash()?;
     let mut engine = select_engine(settings, &config, signals.stop_flag())?;
-    let mut service = Service::start(settings, &config, signals, engine.failed_logins())?;
+    let archive = Archive::open(settings, engine.wal_dir())?;
+    let mut service = Service::start(
+        settings,
+        &config,
+        signals,
+        engine.failed_logins(),
+        archive.clone(),
+    )?;
     if service.is_some() && !config.parameters.is_empty() {
         log::info("the parameters come from the database service: the file's are not read");
     }
 
-    let result = run_engine(settings, signals, &config, admin, &mut engine, &mut service);
+    let result = run_engine(
+        settings,
+        signals,
+        &config,
+        admin,
+        &mut engine,
+        &mut service,
+        &archive,
+    );
     if let Some(service) = &service {
         // The stop may have taken 28 of the container's 30 seconds.
         service.handle.finish(Duration::from_secs(1));
@@ -80,6 +100,7 @@ fn run_engine(
     admin: Option<(String, ScramVerifier)>,
     engine: &mut PostgresEngine,
     service: &mut Option<Service>,
+    archive: &Arc<Archive>,
 ) -> Result<i32> {
     // A new cluster is made as the service desires it. An existing one starts
     // without it: an outage of the service does not keep a database down.
@@ -93,6 +114,12 @@ fn run_engine(
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    if !engine.has_cluster()
+        && !is_new_database(settings, signals, config, engine, service, archive)?
+    {
+        return Ok(0);
     }
 
     let started = (|| -> Result<()> {
@@ -114,7 +141,10 @@ fn run_engine(
         }
         // Before the engine accepts writes: a broken backup path shows at once.
         // It is reported and the engine starts: a database that is down helps no one.
-        if let Some(backup) = &config.backup {
+        // Once the service has given a location, the file's is not read.
+        if let Some(backup) = &config.backup
+            && archive.location().is_none()
+        {
             match walg::check(settings, backup) {
                 Ok(()) => log::info("the backup location takes uploads"),
                 Err(e) => log::info(&format!("the check of the backup location failed: {e}")),
@@ -133,6 +163,10 @@ fn run_engine(
     match started {
         Ok(()) => {
             log::info("the engine runs");
+            backup::close_segments(
+                archive.clone(),
+                select_engine(settings, config, Arc::default())?,
+            );
             // What the agent does in the engine at its start is done: the run's
             // counting of the engine begins.
             // Here and not in the sampler, which may be busy at this moment.
@@ -177,6 +211,76 @@ fn run_engine(
     }
 }
 
+/// Whether an empty database may be made on a volume without a data directory:
+/// only one that never ran. With a location, `log/` says so. Returns `false`
+/// when the agent is asked to stop, which is also how the wait ends for a
+/// database whose data is missing: it starts no engine.
+fn is_new_database(
+    settings: &Settings,
+    signals: &Signals,
+    config: &Config,
+    engine: &PostgresEngine,
+    service: &mut Option<Service>,
+    archive: &Archive,
+) -> Result<bool> {
+    let mut retry = Duration::from_secs(1);
+    let mut missing = false;
+    loop {
+        if let Some(service) = service {
+            service.take_location();
+        }
+        let Some(location) = archive.location() else {
+            return Ok(true);
+        };
+        if !missing {
+            // A cluster of another version is the database's data.
+            engine.refuse_other_majors()?;
+            let deadline = Instant::now() + settings.walg_timeout;
+            let listed = walg::log_holds_something(settings, config, &location, &mut || {
+                if signals.stop_requested() {
+                    Instant::now()
+                } else {
+                    deadline
+                }
+            });
+            if signals.stop_requested() {
+                return Ok(false);
+            }
+            match listed {
+                Ok(false) => {
+                    archive.record(None);
+                    return Ok(true);
+                }
+                Ok(true) => {
+                    log::info(
+                        "the volume has no data directory, but the database has run before: no engine is started",
+                    );
+                    archive.set_data_missing();
+                    missing = true;
+                }
+                Err(e) => {
+                    log::info(&format!(
+                        "whether the database has run before cannot be seen, it is tried again: {e}"
+                    ));
+                    archive.record(Some(e.reason));
+                }
+            }
+        }
+        let until = Instant::now() + retry;
+        retry = (retry * 2).min(LIST_RETRY_MAX);
+        while Instant::now() < until {
+            if signals.stop_requested() {
+                return Ok(false);
+            }
+            if let Some(service) = service {
+                service.take_location();
+            }
+            reap_orphans();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
 fn finish(engine: &mut PostgresEngine) -> Result<i32> {
     log::info("asked to stop");
     engine.stop()?;
@@ -193,6 +297,7 @@ struct Service {
     engine: String,
     major: String,
     seen: u64,
+    archive: Arc<Archive>,
     /// Parameters the engine refused: not tried again until they change.
     refused: Option<Parameters>,
     /// The last desired state seen was for another version.
@@ -205,6 +310,7 @@ impl Service {
         config: &Config,
         signals: &Signals,
         failed_logins: Arc<AtomicU64>,
+        archive: Arc<Archive>,
     ) -> Result<Option<Self>> {
         let Some(service) = &config.service else {
             return Ok(None);
@@ -224,6 +330,7 @@ impl Service {
             engine: select_engine(settings, config, Arc::default())?,
             version: None,
             sampler,
+            archive: archive.clone(),
         };
         let certificate = ServedCertificate::start(
             Client::new(service, REQUEST_TIMEOUT)?,
@@ -246,6 +353,7 @@ impl Service {
             engine: settings.engine.clone(),
             major: settings.major.to_string(),
             seen: 0,
+            archive,
             refused: None,
             other_version: false,
         }))
@@ -265,6 +373,17 @@ impl Service {
         self.handle
             .newer_than(&mut seen)
             .is_some_and(|d| self.is_for_this_image(&d))
+    }
+
+    /// Takes in the backup location of the last desired state read, and leaves
+    /// the rest of it for `apply`.
+    fn take_location(&mut self) {
+        let mut seen = self.seen;
+        if let Some(desired) = self.handle.newer_than(&mut seen)
+            && self.is_for_this_image(&desired)
+        {
+            self.archive.desire(desired.backup_location.as_ref());
+        }
     }
 
     fn is_for_this_image(&mut self, desired: &DesiredState) -> bool {
@@ -290,6 +409,7 @@ impl Service {
         if !self.is_for_this_image(&desired) {
             return;
         }
+        self.archive.desire(desired.backup_location.as_ref());
         self.admin.desire(desired.admin.as_ref());
         let parameters = desired.parameter_texts();
         if self.refused.as_ref() == Some(&parameters) {
@@ -324,9 +444,14 @@ struct Observer {
     /// The last version the engine gave.
     version: Option<String>,
     sampler: Sampler,
+    archive: Arc<Archive>,
 }
 
 impl Source for Observer {
+    fn archive(&mut self) -> Option<ArchiveReport> {
+        self.archive.report()
+    }
+
     fn request_measurements(&mut self) {
         self.sampler.request();
     }

@@ -1,4 +1,5 @@
 use origin_database_agent::agent;
+use origin_database_agent::backup;
 use origin_database_agent::config::{Config, ParamValue};
 use origin_database_agent::engine::Engine;
 use origin_database_agent::error::{Error, Result};
@@ -17,6 +18,7 @@ const USAGE: &str = "usage: origin-database-agent <command>
   status                   print the engine's status as JSON
   apply-parameters <file>  make the JSON object in <file> (or - for stdin) the customer's parameters
   set-admin-hash           read the admin password's SCRAM-SHA-256 verifier from stdin and set it
+  archive-segment <file>   archive a file of the log (the engine's archive_command)
   version
 ";
 
@@ -29,7 +31,7 @@ fn main() -> ExitCode {
     }
     if !matches!(
         command,
-        Some("run" | "status" | "apply-parameters" | "set-admin-hash")
+        Some("run" | "status" | "apply-parameters" | "set-admin-hash" | "archive-segment")
     ) {
         eprint!("{USAGE}");
         return ExitCode::from(2);
@@ -60,6 +62,13 @@ fn dispatch(args: &[String], signals: &Signals) -> Result<u8> {
     if args[0] == "run" {
         log::info(&format!("{} {} starting", settings.engine, settings.major));
         return agent::run(&settings, signals).map(|c| c as u8);
+    }
+
+    if args[0] == "archive-segment" {
+        let file = args
+            .get(1)
+            .ok_or_else(|| Error::Invalid("archive-segment needs a file".into()))?;
+        return Ok(u8::from(!backup::archive_segment(&settings, file)?));
     }
 
     let config = Config::load(&settings.config_path)?;

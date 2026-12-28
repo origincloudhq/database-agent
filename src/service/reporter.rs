@@ -5,6 +5,7 @@
 use super::api::{DesiredState, Health, Report};
 use super::client::{Client, Failure};
 use super::timings::Timings;
+use crate::backup::ArchiveReport;
 use crate::engine::RunState;
 use crate::measure::Measurements;
 use crate::time;
@@ -28,6 +29,10 @@ pub trait Source: Send {
     fn state(&mut self) -> RunState;
     /// Asked for a report of a running engine.
     fn details(&mut self) -> Details;
+    /// The archive of the log, for the report being sent. Must not wait.
+    fn archive(&mut self) -> Option<ArchiveReport> {
+        None
+    }
     /// Asked for ahead of a report: measurements are wanted for it. Must not
     /// wait.
     fn request_measurements(&mut self) {}
@@ -319,6 +324,7 @@ impl Reporter {
             .shared
             .certificate()
             .filter(|_| state == RunState::Running);
+        report.archive = self.source.archive();
         // Without the measurements, which differ from report to report.
         if self.refused.as_ref() == Some(&report) {
             return Ok(());

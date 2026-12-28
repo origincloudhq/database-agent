@@ -1,0 +1,155 @@
+# A stand-in for object storage, over https: path-style PutObject, GetObject,
+# HeadObject, ListObjects and ListObjectsV2, and no delete, ever. It takes only
+# requests signed with the instance's credentials (tests/fixtures/stub.py).
+#
+# What it does is in the file /tmp/s3-mode, when there is one: `refuse` answers
+# 403, `hang` does not answer.
+# Each request is printed as `s3 <method> <path> <status>`.
+import hashlib
+import http.server
+import os
+import ssl
+import time
+import urllib.parse
+from email.utils import formatdate
+from xml.sax.saxutils import escape
+
+ACCESS_KEY = "STUBACCESSKEYID"
+TOKEN = "stub-session-token"
+ROOT = "/tmp/s3"
+
+
+def mode():
+    try:
+        with open("/tmp/s3-mode") as f:
+            return f.read().strip()
+    except FileNotFoundError:
+        return ""
+
+
+def stored(bucket, key):
+    # One file for each object, so that a key is never a path.
+    return os.path.join(ROOT, bucket, urllib.parse.quote(key, safe=""))
+
+
+def keys(bucket):
+    try:
+        return sorted(urllib.parse.unquote(n) for n in os.listdir(os.path.join(ROOT, bucket)))
+    except FileNotFoundError:
+        return []
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def answer(self, status, body=b"", headers=()):
+        print("s3 %s %s %d" % (self.command, self.path, status), flush=True)
+        self.send_response(status)
+        for name, value in headers:
+            self.send_header(name, value)
+        if not any(name == "Content-Length" for name, _ in headers):
+            self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def error(self, status, code):
+        body = "<Error><Code>%s</Code><Message>%s</Message></Error>" % (code, code)
+        self.answer(status, body.encode(), [("Content-Type", "application/xml")])
+
+    def refused(self):
+        while mode() == "hang":
+            time.sleep(0.1)
+        signed = "Credential=%s/" % ACCESS_KEY in self.headers.get("Authorization", "")
+        if not signed or self.headers.get("X-Amz-Security-Token") != TOKEN or mode() == "refuse":
+            self.error(403, "AccessDenied")
+            return True
+        return False
+
+    def target(self):
+        url = urllib.parse.urlsplit(self.path)
+        bucket, _, key = urllib.parse.unquote(url.path).lstrip("/").partition("/")
+        return bucket, key, urllib.parse.parse_qs(url.query, keep_blank_values=True)
+
+    def do_PUT(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if self.refused():
+            return
+        bucket, key, query = self.target()
+        # The SDK names the operation in the query; a part of an upload is not taken.
+        if set(query) - {"x-id"}:
+            return self.error(501, "NotImplemented")
+        os.makedirs(os.path.join(ROOT, bucket), exist_ok=True)
+        with open(stored(bucket, key), "wb") as f:
+            f.write(body)
+        self.answer(200, headers=[("ETag", '"%s"' % hashlib.md5(body).hexdigest())])
+
+    def do_GET(self):
+        if self.refused():
+            return
+        bucket, key, query = self.target()
+        if "versioning" in query:
+            # The instance may read, write and list objects, and nothing else.
+            return self.error(403, "AccessDenied")
+        if not key:
+            return self.list(bucket, query)
+        try:
+            with open(stored(bucket, key), "rb") as f:
+                body = f.read()
+        except FileNotFoundError:
+            return self.error(404, "NoSuchKey")
+        self.answer(200, body, [("Last-Modified", formatdate(usegmt=True))])
+
+    def do_HEAD(self):
+        if self.refused():
+            return
+        bucket, key, _ = self.target()
+        try:
+            size = os.path.getsize(stored(bucket, key))
+        except FileNotFoundError:
+            return self.answer(404)
+        headers = [("Content-Length", str(size)), ("Last-Modified", formatdate(usegmt=True))]
+        self.answer(200, headers=headers)
+
+    def list(self, bucket, query):
+        prefix = query.get("prefix", [""])[0]
+        delimiter = query.get("delimiter", [""])[0]
+        objects, prefixes = [], []
+        for key in keys(bucket):
+            if not key.startswith(prefix):
+                continue
+            rest = key[len(prefix):]
+            if delimiter and delimiter in rest:
+                common = prefix + rest.split(delimiter)[0] + delimiter
+                if common not in prefixes:
+                    prefixes.append(common)
+            else:
+                objects.append(key)
+        xml = "<ListBucketResult><Name>%s</Name><IsTruncated>false</IsTruncated>" % escape(bucket)
+        xml += "<KeyCount>%d</KeyCount>" % (len(objects) + len(prefixes))
+        for key in objects:
+            xml += "<Contents><Key>%s</Key><Size>%d</Size>" % (escape(key), os.path.getsize(stored(bucket, key)))
+            xml += "<LastModified>2026-01-01T00:00:00.000Z</LastModified></Contents>"
+        for common in prefixes:
+            xml += "<CommonPrefixes><Prefix>%s</Prefix></CommonPrefixes>" % escape(common)
+        xml += "</ListBucketResult>"
+        self.answer(200, xml.encode(), [("Content-Type", "application/xml")])
+
+    def refuse_delete(self):
+        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        self.error(403, "AccessDenied")
+
+    do_DELETE = refuse_delete
+    # DeleteObjects is a POST.
+    do_POST = refuse_delete
+
+    def log_message(self, *args):
+        pass
+
+
+def serve(address):
+    server = http.server.ThreadingHTTPServer(address, Handler)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain("/stub/cert.pem", "/stub/key.pem")
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    server.serve_forever()
