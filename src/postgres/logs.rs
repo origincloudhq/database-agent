@@ -3,9 +3,9 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// As much of a line as says whether it is a failed login: the prefix holds the
-/// names of a user and a database, of 63 bytes each at most.
-const HEAD: usize = 512;
+/// As much of a line as says whether it is a failed login: all of it comes
+/// before the names a client chose.
+const HEAD: usize = 128;
 
 /// Fed the log in pieces of any size.
 pub(super) struct Counter {
@@ -36,21 +36,16 @@ impl Counter {
     }
 }
 
-/// Whether a line is of the severity `FATAL` with an `SQLSTATE` of class 28.
-/// The prefix is `%m [%p] %e %q%u@%d `: the time, the process, the state, and
-/// then what a client chose. A further line of a message begins with a tab. A
-/// name with a line break in it can still forge or hide a line.
+/// Whether a line is a refusal at login with an `SQLSTATE` of class 28. The
+/// prefix is `%m [%p] %e %q[%i] %u@%d `: the time, the process, the state, what
+/// the session is doing, and only then the names a client chose. A session that
+/// is logging in shows `authentication` or `startup`, where an error is always
+/// `FATAL`; one that runs a customer's statements shows their command tag or
+/// `idle`, so what a customer raises is not counted. The severity is not looked
+/// for: it follows the names, which could hold one. A further line of a message
+/// begins with a tab. A name with a line break in it can forge a line.
 fn is_failed_login(line: &[u8]) -> bool {
-    const SEVERITIES: [&[u8]; 8] = [
-        b"DEBUG:  ",
-        b"LOG:  ",
-        b"INFO:  ",
-        b"NOTICE:  ",
-        b"WARNING:  ",
-        b"ERROR:  ",
-        b"FATAL:  ",
-        b"PANIC:  ",
-    ];
+    const LOGGING_IN: [&[u8]; 2] = [b" [authentication] ", b" [startup] "];
     let dated = line.len() > 10
         && line[..10].iter().enumerate().all(|(i, b)| match i {
             4 | 7 => *b == b'-',
@@ -59,8 +54,7 @@ fn is_failed_login(line: &[u8]) -> bool {
     if !dated {
         return false;
     }
-    let find = |from: &[u8], what: &[u8]| from.windows(what.len()).position(|w| w == what);
-    let Some(process) = find(line, b" [") else {
+    let Some(process) = line.windows(2).position(|w| w == b" [") else {
         return false;
     };
     let rest = &line[process + 2..];
@@ -68,16 +62,10 @@ fn is_failed_login(line: &[u8]) -> bool {
     let Some(state) = rest[digits..].strip_prefix(b"] ") else {
         return false;
     };
-    if digits == 0 || state.len() < 6 || !state.starts_with(b"28") || state[5] != b' ' {
-        return false;
-    }
-    // The first severity is the line's: a message follows it.
-    let message = &state[6..];
-    SEVERITIES
-        .iter()
-        .filter_map(|s| find(message, s).map(|at| (at, *s)))
-        .min_by_key(|(at, _)| *at)
-        .is_some_and(|(_, severity)| severity == b"FATAL:  ")
+    digits > 0
+        && state.len() > 5
+        && state.starts_with(b"28")
+        && LOGGING_IN.iter().any(|tag| state[5..].starts_with(tag))
 }
 
 #[cfg(test)]
@@ -96,38 +84,53 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_login_is_fatal_of_class_28() {
+    fn a_failed_login_is_a_refusal_at_login_of_class_28() {
         let log = format!(
-            "{START} 28P01 app@appdb FATAL:  password authentication failed for user \"app\"\n\
-             {START} 28000 app@appdb FATAL:  no pg_hba.conf entry\n\
-             {START} 3D000 app@nope FATAL:  database \"nope\" does not exist\n\
-             {START} 53300 app@appdb FATAL:  sorry, too many clients already\n\
+            "{START} 28P01 [authentication] app@appdb FATAL:  password authentication failed\n\
+             {START} 28000 [authentication] app@appdb FATAL:  no pg_hba.conf entry\n\
+             {START} 28000 [startup] nl@appdb FATAL:  role \"nl\" is not permitted to log in\n\
+             {START} 3D000 [startup] app@nope FATAL:  database \"nope\" does not exist\n\
+             {START} 53300 [startup] app@appdb FATAL:  sorry, too many clients already\n\
              {START} 00000 LOG:  database system is ready\n"
         );
         for chunk in [1, 7, 4096] {
-            assert_eq!(counted(&log, chunk), 2, "{chunk}");
+            assert_eq!(counted(&log, chunk), 3, "{chunk}");
+        }
+    }
+
+    #[test]
+    fn a_name_with_a_severity_in_it_hides_no_failed_login() {
+        for severity in [
+            "DEBUG", "LOG", "INFO", "NOTICE", "WARNING", "ERROR", "FATAL", "PANIC",
+        ] {
+            for names in [
+                format!("{severity}:  x@postgres"),
+                format!("app@{severity}:  "),
+            ] {
+                let log =
+                    format!("{START} 28P01 [authentication] {names} FATAL:  password failed\n");
+                assert_eq!(counted(&log, 4096), 1, "{names}");
+            }
         }
     }
 
     #[test]
     fn what_a_customer_raises_is_not_counted() {
         let log = format!(
-            "{START} 28P01 app@appdb ERROR:  FATAL:  made up\n\
-             \t{START} 28P01 app@appdb FATAL:  made up\n\
-             {START} 28000 app@appdb WARNING:  FATAL:  made up\n\
-             {START} 28000 app@appdb LOG:  FATAL:  made up\n\
-             {START} 00000 app@appdb ERROR:  x\n\
-             \tFATAL:  {START} 28P01 \n"
+            "{START} 28P01 [DO] app@appdb ERROR:  FATAL:  made up\n\
+             \t{START} 28P01 [authentication] app@appdb FATAL:  made up\n\
+             {START} 28000 [SELECT] app@appdb WARNING:  made up\n\
+             {START} 28000 [idle] [startup]@[authentication]  LOG:  made up\n\
+             {START} 00000 [DO] app@appdb ERROR:  x\n\
+             \tFATAL:  {START} 28P01 [authentication] \n"
         );
         assert_eq!(counted(&log, 4096), 0);
     }
 
     #[test]
     fn a_long_line_is_counted_once() {
-        let log = format!(
-            "{START} 28P01 a@b FATAL:  {}\n{START} 28P01 a@b FATAL:  x\n",
-            "y".repeat(200 * 1024)
-        );
+        let line = format!("{START} 28P01 [authentication] a@b FATAL:  ");
+        let log = format!("{line}{}\n{line}x\n", "y".repeat(200 * 1024));
         assert_eq!(counted(&log, 4096), 2);
     }
 }

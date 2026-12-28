@@ -1331,6 +1331,13 @@ struct Reporting {
 
 impl Reporting {
     fn start() -> Reporting {
+        let db = Reporting::launch(&[]);
+        db.c.wait_runs(1);
+        db
+    }
+
+    /// As `start`, without waiting for the engine, with `env` for the agent.
+    fn launch(env: &[(&str, &str)]) -> Reporting {
         let stub = Stub::start();
         stub.desire(&format!(
             r#"{{"engine":"postgresql","engine_version":"{}","parameters":{{}}}}"#,
@@ -1342,12 +1349,11 @@ impl Reporting {
         let c = Container::launch(
             &Options {
                 config: &config,
-                env: &[],
+                env,
             },
             &stub.agent_args(),
             Some(&self_signed()),
         );
-        c.wait_runs(1);
         Reporting { c, stub }
     }
 
@@ -1458,7 +1464,7 @@ fn what_is_measured_moves_by_what_the_load_did() {
     );
     let raised = c.admin_sql(
         PASSWORD_A,
-        "DO $$ BEGIN RAISE EXCEPTION USING ERRCODE = '28P01', MESSAGE = E'no\\n2026-01-01 00:00:00.000 UTC [1] 28P01 FATAL:  made up'; END $$;",
+        "DO $$ BEGIN RAISE EXCEPTION USING ERRCODE = '28P01', MESSAGE = E'no\\n2026-01-01 00:00:00.000 UTC [1] 28P01 [authentication] FATAL:  made up'; END $$;",
     );
     assert!(!raised.ok);
     // 3 failed logins, and two refusals that are none. Each asks for TLS:
@@ -1535,12 +1541,32 @@ fn what_is_measured_moves_by_what_the_load_did() {
     ]);
     assert!(flood.ok, "{}", flood.stderr);
     let flooded = db.next();
-    let refused = c
+
+    let flood_refused = c
         .logs()
         .matches("password authentication failed for user \"flood\"")
         .count() as u64;
-    assert!(refused > 0);
-    assert_eq!(counter(&flooded, "failed_logins"), 3 + refused, "{flooded}");
+    assert!(flood_refused > 0);
+    assert_eq!(
+        counter(&flooded, "failed_logins"),
+        3 + flood_refused,
+        "{flooded}"
+    );
+
+    // Names that hold a severity hide nothing, and a role that may not log in
+    // is refused like a wrong password.
+    let may_not = c.admin_sql(PASSWORD_A, "CREATE ROLE nl NOLOGIN PASSWORD 'x'");
+    assert!(may_not.ok, "{}", may_not.stderr);
+    refused("'LOG:  x'", "x", "postgres");
+    refused("admin", "wrong", "'ERROR:  '");
+    refused("nl", "x", "postgres");
+    let named = db.next();
+    assert_eq!(
+        counter(&named, "failed_logins"),
+        counter(&flooded, "failed_logins") + 3,
+        "{named}\n{}",
+        c.logs()
+    );
 
     // A restart of the agent: a new run, whose counters begin at 0.
     c.kill();
@@ -1548,7 +1574,7 @@ fn what_is_measured_moves_by_what_the_load_did() {
     c.wait_runs(2);
     let skip = db.all().len();
     let again = db.next();
-    assert_ne!(again["run"], flooded["run"], "{:?}", &db.all()[skip..]);
+    assert_ne!(again["run"], named["run"], "{:?}", &db.all()[skip..]);
     assert_eq!(counter(&again, "failed_logins"), 0, "{again}");
     assert_eq!(counter(&again, "new_connections"), 0, "{again}");
     assert!(counter(&again, "transactions") < UPKEEP, "{again}");
@@ -1570,6 +1596,17 @@ fn no_counter_falls_or_jumps_after_a_dropped_database_or_a_crash() {
     let dropped = db.next();
     let grew = counter(&dropped, "transactions") - counter(&before, "transactions");
     assert!(grew < UPKEEP, "{before} {dropped}");
+    // One made again under the dropped one's name counts from 0.
+    assert!(c.admin_sql(PASSWORD_A, "CREATE DATABASE doomed").ok);
+    let load = c.sql_as("admin", PASSWORD_A, "doomed", &transactions(300));
+    assert!(load.ok, "{}", load.stderr);
+    let remade = db.next();
+    let grew = counter(&remade, "transactions") - counter(&dropped, "transactions");
+    assert!(
+        (300..300 + 3 * UPKEEP).contains(&grew),
+        "{dropped} {remade}"
+    );
+    let dropped = remade;
 
     // A crash inside the engine, which the agent survives. More is done after
     // it than the statistics held before: its values are above the old ones.
@@ -1649,4 +1686,29 @@ fn the_agents_database_is_made_on_an_existing_cluster_and_is_not_the_admins() {
     c.wait_runs(3);
     assert!(owner().starts_with("admin|"), "{}", owner());
     assert!(c.logs().contains("is not the agent's"), "{}", c.logs());
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn failed_logins_while_the_engine_is_set_up_are_in_no_counter() {
+    // The engine listens, and the admin is not made yet.
+    let db = Reporting::launch(&[("ORIGIN_DB_AGENT_PAUSE_AT", "admin")]);
+    let c = &db.c;
+    c.wait_step("admin");
+    assert!(!c.admin_sql(PASSWORD_A, "SELECT 1").ok);
+    assert!(
+        c.logs()
+            .contains("28P01 [authentication] admin@postgres FATAL:"),
+        "{}",
+        c.logs()
+    );
+    let out = docker(&["exec", &c.name, "touch", "/tmp/origin-agent-resume"]);
+    assert!(out.ok, "{}", out.stderr);
+    c.wait_runs(1);
+    let first = db.next();
+    assert_eq!(counter(&first, "failed_logins"), 0, "{first}");
+    // From then on they are.
+    assert!(!c.admin_sql("wrong", "SELECT 1").ok);
+    let after = db.next();
+    assert!(counter(&after, "failed_logins") > 0, "{after}");
 }

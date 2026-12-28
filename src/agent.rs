@@ -135,8 +135,9 @@ fn run_engine(
             log::info("the engine runs");
             // What the agent does in the engine at its start is done: the run's
             // counting of the engine begins.
+            // Here and not in the sampler, which may be busy at this moment.
             if let Some(service) = service {
-                service.engine_ready.store(true, Ordering::SeqCst);
+                service.count_the_engine_from_now(&engine.failed_logins());
             }
         }
         Err(Error::Interrupted) => return finish(engine),
@@ -248,6 +249,14 @@ impl Service {
             refused: None,
             other_version: false,
         }))
+    }
+
+    /// What the engine did until now, while it was set up, is in no counter:
+    /// its statistics are first read from here on, and the failed logins its
+    /// log held are dropped.
+    fn count_the_engine_from_now(&self, failed_logins: &AtomicU64) {
+        failed_logins.store(0, Ordering::SeqCst);
+        self.engine_ready.store(true, Ordering::SeqCst);
     }
 
     /// Whether a desired state for this image has been read and not yet applied.

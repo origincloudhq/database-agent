@@ -227,10 +227,14 @@ database, role, table or host, and no text of a statement or of the engine's.
 - **A measurement is asked for ahead of its report** and has 5 seconds. What is not there
   by then is left out, never sent as 0. While the engine does not run, the node's are
   measured alone. A report that would pass 16 KiB is sent without them.
+- **What the engine did while the agent set it up is in no counter,** the failed logins of
+  that time neither: the engine's counting begins when the database first runs.
 - **The engine's log passes through the agent** on its way to the container's output. Its
-  lines begin with the time, the process and the `SQLSTATE`, then `user@database`. The
-  agent counts and keeps nothing else. A user or database name with a line break in it can
-  forge or hide a line of the count, which is the database's own.
+  lines begin with the time, the process and the `SQLSTATE`, then, for a session, what it
+  is doing in brackets and `user@database`. A failed login is a line of class 28 of a
+  session in `[authentication]` or `[startup]`; the agent counts it and keeps nothing else
+  of a line. A user or database name with a line break in it can forge a line and so add
+  to the count, which is the database's own.
 
 PostgreSQL's own log, which shares the container's output, names a parameter's new value
 when it reloads (`parameter "work_mem" changed to "8MB"`). The agent's lines do not.
@@ -480,7 +484,7 @@ middle of `initdb` and of the start), a stop with an open idle connection (well 
 30 seconds, with no recovery at the next start), parameters (reload, restart, refusal),
 the admin's rights, and that no log line holds the password hash.
 `ORIGIN_DB_AGENT_PAUSE_AT=<step>` is their hook: the agent waits at that step until it is
-killed. No image sets it. To try a changed agent without building the image again,
+killed, or until a test lets it go on. No image sets it. To try a changed agent without building the image again,
 set `ORIGIN_DB_TEST_AGENT_BIN` to the musl binary and `ORIGIN_DB_TEST_MAJOR` to the
 image's major: the binary is mounted into the container (an official `postgres` image
 does not do, it lacks supautils). `ORIGIN_DB_TEST_VOLUME_DIR` puts the volumes in a

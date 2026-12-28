@@ -16,13 +16,13 @@ pub fn step(name: &str) {
 }
 
 /// A hook for the tests that kill the agent at a given step: with
-/// `ORIGIN_DB_AGENT_PAUSE_AT=<step>` the agent waits there until it is killed.
-/// No image sets it.
+/// `ORIGIN_DB_AGENT_PAUSE_AT=<step>` the agent waits there until it is killed,
+/// or until a test makes the file `/tmp/origin-agent-resume`. No image sets it.
 fn pause_for_test(name: &str) {
     if std::env::var("ORIGIN_DB_AGENT_PAUSE_AT").is_ok_and(|at| at == name) {
         eprintln!("origin-database-agent: paused at step={name} (ORIGIN_DB_AGENT_PAUSE_AT)");
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(3600));
+        while !std::path::Path::new("/tmp/origin-agent-resume").exists() {
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }
 }

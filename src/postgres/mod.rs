@@ -138,7 +138,7 @@ pub struct PostgresEngine {
     child: Option<Child>,
     /// The log of the postmaster started last.
     output: Option<Output>,
-    /// The failed logins the engine's log has held since the agent started.
+    /// The failed logins the engine's log has held.
     failed_logins: Arc<AtomicU64>,
     /// Set when the agent was asked to stop: waits end early.
     interrupt: Arc<AtomicBool>,
@@ -379,9 +379,11 @@ impl PostgresEngine {
              ssl_ciphers = '{TLS12_CIPHERS}'\n\
              logging_collector = off\n\
              log_destination = 'stderr'\n\
-             # The SQLSTATE comes before what a client chose: the agent counts\n\
-             # failed logins by it.\n\
-             log_line_prefix = '%m [%p] %e %q%u@%d '\n\
+             # The SQLSTATE and, in a session, what it is doing come before what a\n\
+             # client chose: the agent counts failed logins by them.\n\
+             log_line_prefix = '%m [%p] %e %q[%i] %u@%d '\n\
+             # Without it, %i is empty.\n\
+             update_process_title = on\n\
              # An error's message stays in the log, the statement that failed does not: a\n\
              # failed ALTER ROLE ... PASSWORD would write the password there.\n\
              log_min_error_statement = panic\n\

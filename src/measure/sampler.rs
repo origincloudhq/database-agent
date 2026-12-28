@@ -38,7 +38,8 @@ pub struct Sampler {
 impl Sampler {
     /// Starts the run. `ready` is set once the agent has done what it does in
     /// the engine at its start: the engine is read from then on.
-    /// `failed_logins` is the count from the engine's log.
+    /// `failed_logins` is the count from the engine's log, which the agent
+    /// starts again at 0 when it sets `ready`.
     pub fn start(
         volume: PathBuf,
         read_engine: ReadEngine,
