@@ -555,6 +555,144 @@ fn no_script_of_an_extension_runs_where_the_caller_can_put_objects() {
     );
 }
 
+#[test]
+#[ignore = "needs Docker and the built image"]
+fn no_script_runs_while_its_schemas_hold_objects_of_others() {
+    let c = with_database();
+    admin(&c, "CREATE EXTENSION vector");
+    let refused_both = |schema: &str| {
+        let why = format!("schema \"{schema}\" holds objects that are not a superuser's");
+        for sql in ["CREATE EXTENSION postgis", "ALTER EXTENSION vector UPDATE"] {
+            refused(&c, "admin", PASSWORD_A, sql, &why);
+        }
+    };
+
+    // One of each kind that has an owner, moved there by the superuser.
+    for (create, kind, object) in [
+        (
+            "CREATE FUNCTION public.f() RETURNS int LANGUAGE sql RETURN 1",
+            "FUNCTION",
+            "f()",
+        ),
+        ("CREATE TABLE public.t ()", "TABLE", "t"),
+        ("CREATE DOMAIN public.d AS int", "DOMAIN", "d"),
+        (
+            "CREATE OPERATOR public.=== (LEFTARG = int, RIGHTARG = int, FUNCTION = int4eq)",
+            "OPERATOR",
+            "=== (int, int)",
+        ),
+        (
+            "CREATE OPERATOR FAMILY public.fam USING btree",
+            "OPERATOR FAMILY",
+            "fam USING btree",
+        ),
+        (
+            "CREATE OPERATOR CLASS public.cls FOR TYPE int USING hash AS STORAGE int",
+            "OPERATOR CLASS",
+            "cls USING hash",
+        ),
+        (
+            "CREATE COLLATION public.coll FROM \"C\"",
+            "COLLATION",
+            "coll",
+        ),
+        (
+            "CREATE CONVERSION public.conv FOR 'LATIN1' TO 'UTF8' FROM iso8859_1_to_utf8",
+            "CONVERSION",
+            "conv",
+        ),
+        (
+            "CREATE TEXT SEARCH CONFIGURATION public.cfg (COPY = simple)",
+            "TEXT SEARCH CONFIGURATION",
+            "cfg",
+        ),
+        (
+            "CREATE TEXT SEARCH DICTIONARY public.dict (TEMPLATE = simple)",
+            "TEXT SEARCH DICTIONARY",
+            "dict",
+        ),
+        (
+            "CREATE TABLE public.s (a int, b int); CREATE STATISTICS public.stat ON a, b FROM public.s",
+            "STATISTICS",
+            "stat",
+        ),
+    ] {
+        superuser(
+            &c,
+            &format!(
+                "\\c appdb\n {create}; ALTER {kind} public.{object} OWNER TO admin; \
+                 ALTER {kind} public.{object} SET SCHEMA extensions"
+            ),
+        );
+        refused_both("extensions");
+        superuser(&c, &format!("\\c appdb\n DROP {kind} extensions.{object}"));
+    }
+    admin(&c, "ALTER EXTENSION vector UPDATE");
+
+    // The schema of a required extension is on the script's path too.
+    superuser(
+        &c,
+        "\\c appdb\n CREATE SCHEMA required; CREATE EXTENSION postgis SCHEMA required; \
+         CREATE TABLE required.t (); ALTER TABLE required.t OWNER TO admin",
+    );
+    refused(
+        &c,
+        "admin",
+        PASSWORD_A,
+        "CREATE EXTENSION postgis_sfcgal",
+        "schema \"required\" holds objects that are not a superuser's",
+    );
+}
+
+/// An extension as an earlier version left it: in `public`, and the admin's.
+#[test]
+#[ignore = "needs Docker and the built image"]
+fn an_extension_with_members_of_others_is_not_moved_updated_or_dropped() {
+    let c = with_database();
+    superuser(
+        &c,
+        "\\c appdb\n CREATE EXTENSION citext SCHEMA public; CREATE EXTENSION hstore SCHEMA public; \
+         UPDATE pg_extension SET extowner = 'admin'::regrole WHERE extname IN ('citext', 'hstore')",
+    );
+    admin(
+        &c,
+        "CREATE FUNCTION public.mine() RETURNS int LANGUAGE sql RETURN 1; \
+         ALTER EXTENSION citext ADD FUNCTION public.mine()",
+    );
+    for sql in [
+        "ALTER EXTENSION citext SET SCHEMA extensions",
+        "ALTER EXTENSION citext UPDATE",
+        "DROP EXTENSION citext",
+        "DROP EXTENSION IF EXISTS hstore, citext",
+    ] {
+        refused(
+            &c,
+            "admin",
+            PASSWORD_A,
+            sql,
+            "extension \"citext\" has members that are not a superuser's",
+        );
+    }
+
+    // Members that are all the superuser's: it moves, as does the other one
+    // once the admin's function is out of it.
+    admin(&c, "ALTER EXTENSION hstore SET SCHEMA extensions");
+    admin(
+        &c,
+        "ALTER EXTENSION citext DROP FUNCTION public.mine(); \
+         ALTER EXTENSION citext SET SCHEMA extensions; ALTER EXTENSION citext UPDATE; \
+         DROP EXTENSION citext",
+    );
+
+    refused(
+        &c,
+        "admin",
+        PASSWORD_A,
+        "DROP EXTENSION plpgsql",
+        "must be owner",
+    );
+}
+
 /// Functions, operators and a cast in `schema`, which record who runs them in
 /// `public.ran`. Their argument types make them a better match than
 /// `pg_catalog`'s own, for a script that had the schema on its path.

@@ -40,6 +40,9 @@ const SQL_TIMEOUT: Duration = Duration::from_secs(30);
 /// The extensions created in every database, and so in every new one.
 const PRELOADED_EXTENSIONS: &[&str] = &["pg_stat_statements"];
 
+/// The extensions every database has from `initdb`. They stay the superuser's.
+const BUILTIN_EXTENSIONS: &[&str] = &["plpgsql"];
+
 /// Marks a refusal in the engine's words, until `without_values` replaces them.
 const ENGINE_REFUSED: &str = "engine: ";
 
@@ -77,10 +80,10 @@ fn allowlisted_extensions() -> impl Iterator<Item = &'static str> {
 }
 
 /// The extensions the admin may create, update and drop: the allowlist, less
-/// those the agent manages itself, which no statement of the admin touches.
+/// those the agent manages itself and the engine's own, which it leaves alone.
 fn privileged_extensions() -> Vec<&'static str> {
     allowlisted_extensions()
-        .filter(|e| !PRELOADED_EXTENSIONS.contains(e))
+        .filter(|e| !PRELOADED_EXTENSIONS.contains(e) && !BUILTIN_EXTENSIONS.contains(e))
         .collect()
 }
 
@@ -884,6 +887,15 @@ mod tests {
             n.bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
         }));
+    }
+
+    #[test]
+    fn the_agents_and_the_engines_extensions_are_not_the_admins() {
+        let privileged = privileged_extensions();
+        assert!(privileged.contains(&"vector"));
+        for kept in ["pg_stat_statements", "plpgsql"] {
+            assert!(!privileged.contains(&kept), "{kept}");
+        }
     }
 
     #[test]
