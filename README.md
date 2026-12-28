@@ -17,7 +17,7 @@ it runs next to customers' data: anyone can read what it does.
 
 The agent is built in parts. This is the first: the `Engine` interface, its PostgreSQL
 implementation (`initialize`, `start`, `stop`, `apply_parameters`, `set_admin_hash`,
-`status`, `set_certificate`, `serves_certificate`), and the images for PostgreSQL 18 and 19. The other methods of the interface
+`status`, `set_certificate`, `serves_certificate`, `measure`), and the images for PostgreSQL 18 and 19. The other methods of the interface
 are declared and answer "not implemented yet". The agent's client of the database
 service is there too; without a service configured, a configuration file and a few
 commands drive it.
@@ -190,6 +190,52 @@ What the agent does with it:
   configuration file, as the administrator's password does while the desired state has no
   `admin`.
 
+### Measurements
+
+The report every 15 seconds says what was measured, as `measurements`, for the customer's
+metrics. It holds the names below, integers and `run`, a random UUID: no name of a
+database, role, table or host, and no text of a statement or of the engine's.
+
+| Counter, since the run began | Counts | From |
+| --- | --- | --- |
+| `transactions` | Those that ended, committed or rolled back | `pg_stat_database`: `xact_commit + xact_rollback` |
+| `new_connections` | Connections that logged in | `pg_stat_database`: `sessions` |
+| `failed_logins` | Attempts the engine refused because of who asked or how (`SQLSTATE` class 28) | the engine's log |
+| `read_bytes` | Read by the engine from its data and log files | `pg_stat_io`: `read_bytes` |
+| `write_bytes` | Written by the engine to its data and log files | `pg_stat_io`: `write_bytes + extend_bytes` |
+| `cpu_milliseconds` | CPU time the node used, over all its CPUs | `/proc/stat`: `user + nice + system + irq + softirq` |
+| `disk_read_bytes`, `disk_write_bytes` | Read from and written to the data volume's device | `/proc/diskstats` |
+
+| Level, now | Is | From |
+| --- | --- | --- |
+| `storage_used_bytes` | In use on the data volume, the engine's log and temporary files included | `statvfs` |
+| `open_connections` | Connections logged in, busy or idle | `pg_stat_activity` |
+
+- **The platform's sessions are not counted.** The agent and the backup use a database of
+  their own, `origin_agent`, which only the superuser can connect to; the agent makes it at
+  a start. It is left out of `transactions`, `new_connections` and `open_connections`.
+  Tools that connect to every database have to skip it. If a database of that name is
+  there already and is not the superuser's, the agent leaves it alone, and those three
+  are not measured.
+- **The engine's own upkeep counts** where the engine does not tell it apart, such as
+  autovacuum's transactions and checkpoints. The CPU time, the disk's traffic and the
+  storage in use are the whole node's.
+- **A run begins with the agent,** with every counter at 0. The agent adds what each
+  database's row, each row of `pg_stat_io` and each system counter grew by, so that a
+  dropped database or a crash inside the engine makes no counter fall. What was counted
+  and not reported when the agent ends is lost: a counter may be too low, not too high.
+- **A measurement is asked for ahead of its report** and has 5 seconds. What is not there
+  by then is left out, never sent as 0. While the engine does not run, the node's are
+  measured alone. A report that would pass 16 KiB is sent without them.
+- **What the engine did while the agent set it up is in no counter,** the failed logins of
+  that time neither: the engine's counting begins when the database first runs.
+- **The engine's log passes through the agent** on its way to the container's output. Its
+  lines begin with the time, the process and the `SQLSTATE`, then, for a session, what it
+  is doing in brackets and `user@database`. A failed login is a line of class 28 of a
+  session in `[authentication]` or `[startup]`; the agent counts it and keeps nothing else
+  of a line. A user or database name with a line break in it can forge a line and so add
+  to the count, which is the database's own.
+
 PostgreSQL's own log, which shares the container's output, names a parameter's new value
 when it reloads (`parameter "work_mem" changed to "8MB"`). The agent's lines do not.
 
@@ -250,6 +296,8 @@ reproducible. It needs an `x86_64` CPU with AES, AVX2, ADX and BMI2 (most since 
   over the local socket, and makes a TLS handshake with it over `127.0.0.1` to see which
   certificate it serves. Outgoing: the database service and the metadata service,
   when configured, and WAL-G's connections to the configured backup location.
+- **The node's counters:** `/proc/stat`, `/proc/diskstats` and the data volume's
+  `statvfs`, for the measurements.
 - **Processes:** the engine and its tools (`initdb`, `psql`, `pg_isready`, `pg_ctl`,
   `postgres -C`), and `wal-g`.
 
@@ -436,7 +484,7 @@ middle of `initdb` and of the start), a stop with an open idle connection (well 
 30 seconds, with no recovery at the next start), parameters (reload, restart, refusal),
 the admin's rights, and that no log line holds the password hash.
 `ORIGIN_DB_AGENT_PAUSE_AT=<step>` is their hook: the agent waits at that step until it is
-killed. No image sets it. To try a changed agent without building the image again,
+killed, or until a test lets it go on. No image sets it. To try a changed agent without building the image again,
 set `ORIGIN_DB_TEST_AGENT_BIN` to the musl binary and `ORIGIN_DB_TEST_MAJOR` to the
 image's major: the binary is mounted into the container (an official `postgres` image
 does not do, it lacks supautils). `ORIGIN_DB_TEST_VOLUME_DIR` puts the volumes in a

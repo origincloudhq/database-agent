@@ -13,6 +13,9 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
+/// The database of the agent's own, where its sessions and the backup's are.
+pub const AGENT_DATABASE: &str = "origin_agent";
+
 const FIELD: char = '\u{1f}';
 const RECORD: char = '\u{1e}';
 
@@ -29,6 +32,8 @@ pub struct Client {
     pub bin_dir: PathBuf,
     pub socket_dir: PathBuf,
     pub home: PathBuf,
+    /// The cluster's data directory.
+    pub data_dir: PathBuf,
 }
 
 impl Client {
@@ -45,11 +50,29 @@ impl Client {
         cmd
     }
 
+    /// The file that says that the cluster has the agent's database.
+    pub fn agent_database_marker(&self) -> PathBuf {
+        self.data_dir.join("origin-agent-database")
+    }
+
+    /// Where the agent's sessions are. A cluster that lacks the agent's
+    /// database gets it at its start, before the run begins.
+    pub fn database(&self) -> &'static str {
+        if self.agent_database_marker().exists() {
+            AGENT_DATABASE
+        } else {
+            "postgres"
+        }
+    }
+
     pub fn ready(&self) -> Readiness {
         let mut cmd = self.command("pg_isready");
-        cmd.args(["-q", "-h"])
-            .arg(&self.socket_dir)
-            .args(["-U", "postgres", "-d", "postgres"]);
+        cmd.args(["-q", "-h"]).arg(&self.socket_dir).args([
+            "-U",
+            "postgres",
+            "-d",
+            self.database(),
+        ]);
         match proc::run(cmd, None, Duration::from_secs(10)).map(|o| o.status.code()) {
             Ok(Some(0)) => Readiness::Ready,
             Ok(Some(1)) => Readiness::Starting,
@@ -130,7 +153,7 @@ impl Client {
     }
 
     pub fn exec(&self, sql: &str, timeout: Duration) -> Result<String> {
-        self.exec_in("postgres", sql, false, timeout)
+        self.exec_in(self.database(), sql, false, timeout)
     }
 
     /// Runs a query and splits its rows into fields.

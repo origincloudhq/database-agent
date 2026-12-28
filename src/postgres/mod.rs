@@ -15,8 +15,10 @@
 mod client;
 mod defaults;
 mod files;
+mod logs;
 mod output;
 mod params;
+mod statistics;
 mod tls;
 
 use crate::certificate::Certificate;
@@ -24,16 +26,19 @@ use crate::engine::{ApplyOutcome, Engine, Parameters, Role, RunState, Status};
 use crate::error::{Error, Result};
 use crate::instance::Instance;
 use crate::log;
+use crate::measure::EngineReading;
 use crate::scram::ScramVerifier;
 use crate::settings::Settings;
+pub use client::AGENT_DATABASE;
 use client::{Client, Readiness, quote_ident, quote_literal};
 use output::Output;
+use statistics::FLUSH_STATISTICS;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -133,6 +138,8 @@ pub struct PostgresEngine {
     child: Option<Child>,
     /// The log of the postmaster started last.
     output: Option<Output>,
+    /// The failed logins the engine's log has held.
+    failed_logins: Arc<AtomicU64>,
     /// Set when the agent was asked to stop: waits end early.
     interrupt: Arc<AtomicBool>,
 }
@@ -145,6 +152,7 @@ impl PostgresEngine {
             admin_user: "admin".into(),
             child: None,
             output: None,
+            failed_logins: Arc::default(),
             interrupt: Arc::default(),
         }
     }
@@ -162,6 +170,11 @@ impl PostgresEngine {
     pub fn with_interrupt(mut self, flag: Arc<AtomicBool>) -> Self {
         self.interrupt = flag;
         self
+    }
+
+    /// The count of the failed logins, as the log is read.
+    pub fn failed_logins(&self) -> Arc<AtomicU64> {
+        self.failed_logins.clone()
     }
 
     /// Whether the agent runs the engine itself.
@@ -255,6 +268,7 @@ impl PostgresEngine {
             bin_dir: self.settings.bin_dir.clone(),
             socket_dir: self.settings.run_dir.clone(),
             home: self.settings.data_root.clone(),
+            data_dir: self.data_dir(),
         }
     }
 
@@ -365,7 +379,11 @@ impl PostgresEngine {
              ssl_ciphers = '{TLS12_CIPHERS}'\n\
              logging_collector = off\n\
              log_destination = 'stderr'\n\
-             log_line_prefix = '%m [%p] %q%u@%d '\n\
+             # The SQLSTATE and, in a session, what it is doing come before what a\n\
+             # client chose: the agent counts failed logins by them.\n\
+             log_line_prefix = '%m [%p] %e %q[%i] %u@%d '\n\
+             # Without it, %i is empty.\n\
+             update_process_title = on\n\
              # An error's message stays in the log, the statement that failed does not: a\n\
              # failed ALTER ROLE ... PASSWORD would write the password there.\n\
              log_min_error_statement = panic\n\
@@ -456,7 +474,8 @@ impl PostgresEngine {
                         "CREATE SCHEMA IF NOT EXISTS {schema};\n\
                          GRANT USAGE ON SCHEMA {schema} TO PUBLIC;\n\
                          CREATE EXTENSION IF NOT EXISTS {ext} SCHEMA {schema};\n\
-                         ALTER EXTENSION {ext} SET SCHEMA {schema};"
+                         ALTER EXTENSION {ext} SET SCHEMA {schema};\n\
+                         {FLUSH_STATISTICS}"
                     ),
                     false,
                     SQL_TIMEOUT,
@@ -600,7 +619,11 @@ impl PostgresEngine {
             .stdin(Stdio::null())
             .stderr(Stdio::piped());
         let mut child = cmd.spawn().map_err(Error::io("start postgres"))?;
-        self.output = child.stderr.take().map(Output::forward);
+        let failed = &self.failed_logins;
+        self.output = child
+            .stderr
+            .take()
+            .map(|log| Output::forward(log, failed.clone()));
         self.child = Some(child);
 
         self.step("ready")?;
@@ -641,6 +664,87 @@ impl PostgresEngine {
     fn signal(child: &Child, sig: libc::c_int) {
         // SAFETY: the pid is of a child that has not been waited for.
         unsafe { libc::kill(child.id() as libc::pid_t, sig) };
+    }
+}
+
+impl PostgresEngine {
+    fn apply(&mut self, parameters: &Parameters) -> Result<ApplyOutcome> {
+        params::Allowlist::of(self.settings.major)?.validate(parameters)?;
+        let old = self.read_user_parameters()?;
+        let changed = params::changed(&old, parameters);
+        if changed.is_empty() {
+            return Ok(ApplyOutcome::default());
+        }
+        // A configuration the engine refuses never becomes the live one: the next start would fail on it.
+        self.check_configuration(parameters)?;
+        let path = self.user_parameters_path();
+        files::write_atomic(&path, &params::render(parameters))?;
+
+        let waits = |changed| {
+            Ok(ApplyOutcome {
+                on_next_start: changed,
+                ..Default::default()
+            })
+        };
+        if !self.postmaster_runs()? {
+            return waits(changed);
+        }
+        // Through a signal, not a session, and whether or not the engine
+        // answers: it takes the file up even when no one can connect, so that it
+        // never runs on what the file no longer holds, and a change that locked
+        // everyone out can be undone.
+        if let Err(e) = self.reload_engine() {
+            let _ = files::write_atomic(&path, &params::render(&old));
+            return Err(e);
+        }
+        // Starting up or not answering: it has the signal, but cannot be asked.
+        if self.client().ready() != Readiness::Ready {
+            return waits(changed);
+        }
+        let restart_required = self.needing_restart(&changed)?;
+        let reloaded = changed
+            .iter()
+            .filter(|n| !restart_required.contains(n))
+            .cloned()
+            .collect();
+        Ok(ApplyOutcome {
+            reloaded,
+            restart_required,
+            on_next_start: Vec::new(),
+        })
+    }
+
+    fn set_admin(&mut self, hash: &ScramVerifier) -> Result<()> {
+        let role = quote_ident(&self.admin_user);
+        let name = quote_literal(&self.admin_user);
+        validate_admin_user(&self.admin_user)?;
+        // No superuser: the admin creates roles and databases and reads statistics.
+        let attributes = "LOGIN CREATEROLE CREATEDB NOSUPERUSER NOREPLICATION NOBYPASSRLS";
+        // In the agent's database: this is also done during a run.
+        let database = self.client().database();
+        let create = format!(
+            "DO $do$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = {name}) THEN CREATE ROLE {role} {attributes}; END IF; END $do$;\n"
+        );
+        self.client()
+            .exec_in(database, &create, false, SQL_TIMEOUT)?;
+        let group = quote_ident(EXTENSIONS_ROLE);
+        let group_name = quote_literal(EXTENSIONS_ROLE);
+        // Without SET ROLE to it and without the ADMIN option: the admin cannot
+        // make anyone else a member.
+        let membership = format!(
+            "DO $do$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = {group_name}) THEN CREATE ROLE {group} NOLOGIN; END IF; END $do$;\n\
+             GRANT {group} TO {role} WITH INHERIT TRUE, SET FALSE;\n"
+        );
+        self.client()
+            .exec_in(database, &membership, false, SQL_TIMEOUT)?;
+        // Apart, and as a secret: an error of this statement says nothing of its text.
+        let password = format!(
+            "ALTER ROLE {role} {attributes} PASSWORD {};\nGRANT pg_monitor TO {role};\n",
+            hash.sql_literal()
+        );
+        self.client()
+            .exec_in(database, &password, true, SQL_TIMEOUT)?;
+        Ok(())
     }
 }
 
@@ -692,6 +796,7 @@ impl Engine for PostgresEngine {
             self.start_without_certificate(e)?;
         }
         self.step("extensions")?;
+        self.ensure_agent_database()?;
         self.ensure_extensions()
     }
 
@@ -751,80 +856,11 @@ impl Engine for PostgresEngine {
     }
 
     fn apply_parameters(&mut self, parameters: &Parameters) -> Result<ApplyOutcome> {
-        params::Allowlist::of(self.settings.major)?.validate(parameters)?;
-        let old = self.read_user_parameters()?;
-        let changed = params::changed(&old, parameters);
-        if changed.is_empty() {
-            return Ok(ApplyOutcome::default());
-        }
-        // A configuration the engine refuses never becomes the live one: the next start would fail on it.
-        self.check_configuration(parameters)?;
-        let path = self.user_parameters_path();
-        files::write_atomic(&path, &params::render(parameters))?;
-
-        let waits = |changed| {
-            Ok(ApplyOutcome {
-                on_next_start: changed,
-                ..Default::default()
-            })
-        };
-        if !self.postmaster_runs()? {
-            return waits(changed);
-        }
-        // Through a signal, not a session, and whether or not the engine
-        // answers: it takes the file up even when no one can connect, so that it
-        // never runs on what the file no longer holds, and a change that locked
-        // everyone out can be undone.
-        if let Err(e) = self.reload_engine() {
-            let _ = files::write_atomic(&path, &params::render(&old));
-            return Err(e);
-        }
-        // Starting up or not answering: it has the signal, but cannot be asked.
-        if self.client().ready() != Readiness::Ready {
-            return waits(changed);
-        }
-        let restart_required = self.needing_restart(&changed)?;
-        let reloaded = changed
-            .iter()
-            .filter(|n| !restart_required.contains(n))
-            .cloned()
-            .collect();
-        Ok(ApplyOutcome {
-            reloaded,
-            restart_required,
-            on_next_start: Vec::new(),
-        })
+        self.apply(parameters)
     }
 
     fn set_admin_hash(&mut self, hash: &ScramVerifier) -> Result<()> {
-        let role = quote_ident(&self.admin_user);
-        let name = quote_literal(&self.admin_user);
-        validate_admin_user(&self.admin_user)?;
-        // No superuser: the admin creates roles and databases and reads statistics.
-        let attributes = "LOGIN CREATEROLE CREATEDB NOSUPERUSER NOREPLICATION NOBYPASSRLS";
-        let create = format!(
-            "DO $do$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = {name}) THEN CREATE ROLE {role} {attributes}; END IF; END $do$;\n"
-        );
-        self.client()
-            .exec_in("postgres", &create, false, SQL_TIMEOUT)?;
-        let group = quote_ident(EXTENSIONS_ROLE);
-        let group_name = quote_literal(EXTENSIONS_ROLE);
-        // Without SET ROLE to it and without the ADMIN option: the admin cannot
-        // make anyone else a member.
-        let membership = format!(
-            "DO $do$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = {group_name}) THEN CREATE ROLE {group} NOLOGIN; END IF; END $do$;\n\
-             GRANT {group} TO {role} WITH INHERIT TRUE, SET FALSE;\n"
-        );
-        self.client()
-            .exec_in("postgres", &membership, false, SQL_TIMEOUT)?;
-        // Apart, and as a secret: an error of this statement says nothing of its text.
-        let password = format!(
-            "ALTER ROLE {role} {attributes} PASSWORD {};\nGRANT pg_monitor TO {role};\n",
-            hash.sql_literal()
-        );
-        self.client()
-            .exec_in("postgres", &password, true, SQL_TIMEOUT)?;
-        Ok(())
+        self.set_admin(hash)
     }
 
     fn set_certificate(&mut self, certificate: &Certificate) -> Result<bool> {
@@ -833,6 +869,10 @@ impl Engine for PostgresEngine {
 
     fn serves_certificate(&mut self, certificate: &Certificate) -> Option<bool> {
         self.serves(certificate)
+    }
+
+    fn measure(&mut self, timeout: Duration) -> Result<EngineReading> {
+        self.statistics(timeout)
     }
 
     fn status(&mut self) -> Result<Status> {

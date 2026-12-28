@@ -2,6 +2,7 @@
 
 use crate::config::ParamValue;
 use crate::engine::{Parameters, RunState};
+use crate::measure::Measurements;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -97,6 +98,9 @@ pub struct Report {
     /// When the certificate the engine serves expires.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub certificate_expires_at: Option<String>,
+    /// What the agent measured, in the contract's names and integers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub measurements: Option<Measurements>,
 }
 
 impl Report {
@@ -129,6 +133,7 @@ impl Report {
                 .collect(),
             admin_password_version: None,
             certificate_expires_at: None,
+            measurements: None,
         }
     }
 }

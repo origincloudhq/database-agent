@@ -1,12 +1,15 @@
 //! The engine's log on its way to the agent's standard error. The agent reads
-//! it for one thing: whether a start failed on the certificate or its key.
+//! it for two things: whether a start failed on the certificate or its key, and
+//! how many logins failed. It keeps nothing of a line.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::Duration;
+
+use super::logs;
 
 /// How long the rest of a stopped engine's log is waited for.
 const DRAIN: Duration = Duration::from_secs(2);
@@ -28,8 +31,8 @@ pub struct Output {
 }
 
 impl Output {
-    /// Passes `log` on until it ends.
-    pub fn forward(log: impl Read + Send + 'static) -> Self {
+    /// Passes `log` on until it ends, and counts the failed logins in `failed`.
+    pub fn forward(log: impl Read + Send + 'static, failed: Arc<AtomicU64>) -> Self {
         let refused = Arc::new(AtomicBool::new(false));
         let said = refused.clone();
         let (end, ended) = mpsc::channel::<()>();
@@ -37,11 +40,13 @@ impl Output {
             let _end = end;
             let mut log = BufReader::new(log);
             let mut line = Vec::new();
+            let mut logins = logs::Counter::new(failed);
             while (&mut log)
                 .take(LINE)
                 .read_until(b'\n', &mut line)
                 .is_ok_and(|read| read > 0)
             {
+                logins.feed(&line);
                 if refuses_certificate(&String::from_utf8_lossy(&line)) {
                     said.store(true, Ordering::SeqCst);
                 }

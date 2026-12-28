@@ -38,6 +38,9 @@ fn command(settings: &Settings, backup: &BackupConfig) -> Result<Command> {
     cmd.env_clear()
         .env("PATH", "/usr/local/bin:/usr/bin:/bin")
         .env("HOME", &settings.data_root)
+        // A backup's sessions are in the agent's database, so that they are in
+        // none of the customer's counts.
+        .env("PGDATABASE", crate::postgres::AGENT_DATABASE)
         .envs(&backup.environment)
         .env(prefix, &backup.location);
     Ok(cmd)
