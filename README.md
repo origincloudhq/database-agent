@@ -324,7 +324,8 @@ replace its own handling of them with `images/supautils/origin_extensions.c`, wh
 these rules.
 
 **Who.** The admin, the one member of the role `origin_extensions`, which the agent
-makes; only in a database it owns, and only for the extensions on the list. Anywhere
+makes; only in a database it owns, and only for the extensions on the list, without
+`pg_stat_statements` and `plpgsql`. Anywhere
 else, `postgres` and `template1` among them, PostgreSQL decides as for any other role:
 it lets a role that may create in the database create the *trusted* extensions, and
 refuses the rest. The extensions and their objects belong to the superuser `postgres`.
@@ -347,6 +348,11 @@ superuser:
 - a database that lacks the schema gets it with the first extension. If one of that name
   is there already and is not the superuser's alone, such as one the admin made, the
   statement is refused;
+- `CREATE EXTENSION`, `ALTER EXTENSION ... UPDATE` and `... SET SCHEMA` are refused
+  while `extensions`, or the schema of a required extension, holds an object that is not
+  a superuser's, however it got there;
+- an extension with a member that is not a superuser's is neither updated nor moved, and
+  the admin cannot drop it;
 - `CREATE EXTENSION` and `ALTER EXTENSION ... UPDATE` are refused while the session has
   temporary tables or types (`DISCARD TEMP` drops them);
 - an extension whose control file fixes a schema of its own cannot be created. That is
@@ -374,6 +380,20 @@ the admin would make `extensions` and own it, and the extensions are then refuse
 extension before updating it: `ALTER EXTENSION <name> SET SCHEMA extensions`. What
 names its objects with `public.` has to follow. This does not apply to
 `pg_stat_statements` in the admin's databases: the admin can neither move nor update it.
+
+An extension can be moved if all of the following hold:
+
+- its members are all a superuser's, as PostgreSQL makes them when any role creates a
+  trusted extension;
+- PostgreSQL can relocate it (`relocatable` in `pg_available_extension_versions`);
+- the extensions it requires are in `extensions` already, so move those first.
+
+The admin's own objects in an extension it owns (added with `ALTER EXTENSION ... ADD`)
+are taken out with `ALTER EXTENSION <name> DROP ...`, after which it can be moved. An
+extension that still cannot be moved is replaced: dump the data that depends on it, drop
+those dependents and the extension, create it again (it lands in `extensions`) and
+restore. The admin cannot drop an extension with a member that is not a superuser's; take
+the member out first.
 
 Upstream, the library also lets its privileged role alter other roles and create event
 triggers, publications and foreign data wrappers. The images patch this out.

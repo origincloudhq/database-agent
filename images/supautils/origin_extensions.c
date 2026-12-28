@@ -6,14 +6,16 @@
  *    extensions, and only in a database it owns. Anywhere else they are
  *    PostgreSQL's to decide, as for any other role.
  *
- * 2. No script of an extension runs, for anyone but a superuser, with a place on
- *    its search_path where the caller could have put an object. PostgreSQL runs
- *    a script with the extension's schema, those of the extensions it requires,
- *    and pg_temp on the path. So every extension goes into one schema that is
- *    the superuser's and that no one else can create in, whatever the statement
- *    says, and the session must have no temporary objects. This holds for every
- *    role: PostgreSQL itself runs a trusted extension's script as the
- *    superuser.
+ * 2. No script of an extension runs, for anyone but a superuser, with an object
+ *    on its search_path that is not a superuser's. PostgreSQL runs a script
+ *    with the extension's schema, those of the extensions it requires, and
+ *    pg_temp on the path. So every extension goes into one schema that is the
+ *    superuser's and that no one else can create in, whatever the statement
+ *    says; that schema and the required ones must hold the superuser's objects
+ *    alone, and the session must have no temporary objects. Nor is an extension
+ *    moved or updated with a member that is someone else's, or dropped with one
+ *    as the superuser. This holds for every role: PostgreSQL itself runs a
+ *    trusted extension's script as the superuser.
  */
 #include "origin_extensions.h"
 
@@ -124,6 +126,59 @@ static void require_superusers_schema(Oid schema) {
                      "again.")));
 }
 
+/*
+ * Refuses a schema that holds an object of anyone but a superuser, however it
+ * got there. pg_ts_parser and pg_ts_template have no owner: only a superuser
+ * makes or moves one.
+ */
+static void require_superusers_objects(Oid schema) {
+  if (query("SELECT 1 FROM ("
+            "SELECT relnamespace, relowner FROM pg_class "
+            "UNION ALL SELECT pronamespace, proowner FROM pg_proc "
+            "UNION ALL SELECT typnamespace, typowner FROM pg_type "
+            "UNION ALL SELECT oprnamespace, oprowner FROM pg_operator "
+            "UNION ALL SELECT opcnamespace, opcowner FROM pg_opclass "
+            "UNION ALL SELECT opfnamespace, opfowner FROM pg_opfamily "
+            "UNION ALL SELECT collnamespace, collowner FROM pg_collation "
+            "UNION ALL SELECT connamespace, conowner FROM pg_conversion "
+            "UNION ALL SELECT cfgnamespace, cfgowner FROM pg_ts_config "
+            "UNION ALL SELECT dictnamespace, dictowner FROM pg_ts_dict "
+            "UNION ALL SELECT stxnamespace, stxowner FROM pg_statistic_ext"
+            ") AS o (namespace, owner) "
+            "JOIN pg_roles r ON r.oid = o.owner "
+            "WHERE o.namespace = $1::oid AND NOT r.rolsuper LIMIT 1",
+            psprintf("%u", schema)) != NIL)
+    ereport(ERROR,
+            (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+             errmsg("schema \"%s\" holds objects that are not a superuser's",
+                    get_namespace_name(schema)),
+             errdetail("An extension's script could find them."),
+             errhint("Move them to another schema, or drop them.")));
+}
+
+/*
+ * Refuses an extension with a member that is not a superuser's. pg_shdepend
+ * names the owner of every object but the bootstrap superuser's.
+ */
+static void require_superusers_members(const char *name) {
+  if (query("SELECT 1 FROM pg_extension e "
+            "JOIN pg_depend d ON d.refclassid = 'pg_extension'::regclass "
+            "AND d.refobjid = e.oid AND d.deptype = 'e' "
+            "JOIN pg_shdepend s ON s.classid = d.classid "
+            "AND s.objid = d.objid AND s.deptype = 'o' "
+            "AND s.dbid = (SELECT oid FROM pg_database "
+            "WHERE datname = current_database()) "
+            "JOIN pg_roles r ON r.oid = s.refobjid "
+            "WHERE e.extname = $1 AND NOT r.rolsuper LIMIT 1",
+            name) != NIL)
+    ereport(ERROR,
+            (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+             errmsg("extension \"%s\" has members that are not a superuser's",
+                    name),
+             errhint("Their owner can take them out with ALTER EXTENSION ... "
+                     "DROP.")));
+}
+
 /* pg_temp is on a script's path: relations and types there are found by it. */
 static void require_no_temporary_objects(void) {
   Oid temp;
@@ -153,8 +208,12 @@ static void require_safe_dependencies(const char *name) {
       name);
   ListCell *lc;
 
-  foreach (lc, schemas)
-    require_superusers_schema(atooid((char *)lfirst(lc)));
+  foreach (lc, schemas) {
+    Oid schema = atooid((char *)lfirst(lc));
+
+    require_superusers_schema(schema);
+    require_superusers_objects(schema);
+  }
 }
 
 /*
@@ -194,6 +253,7 @@ static PlannedStmt *prepare_create(PlannedStmt *pstmt) {
   const char          *fixed;
   const char          *schema;
   bool                 given = false;
+  Oid                  namespace;
   ListCell            *lc;
 
   fixed = fixed_schema(stmt->extname);
@@ -209,7 +269,9 @@ static PlannedStmt *prepare_create(PlannedStmt *pstmt) {
   }
 
   if (fixed == NULL) ensure_schema();
-  require_superusers_schema(get_namespace_oid(schema, false));
+  namespace = get_namespace_oid(schema, false);
+  require_superusers_schema(namespace);
+  require_superusers_objects(namespace);
   require_safe_dependencies(stmt->extname);
   require_no_temporary_objects();
 
@@ -296,15 +358,29 @@ bool origin_handle_extension_stmt(Node *stmt, const utility_hook_args *args,
       return false;
 
     if (IsA(stmt, AlterObjectSchemaStmt)) {
+      Oid target;
+
       if (strcmp(((AlterObjectSchemaStmt *)stmt)->newschema, ORIGIN_SCHEMA) != 0)
         refuse_schema(name, ORIGIN_SCHEMA);
       ensure_schema();
-      require_superusers_schema(get_namespace_oid(ORIGIN_SCHEMA, false));
+      target = get_namespace_oid(ORIGIN_SCHEMA, false);
+      require_superusers_members(name);
+      require_superusers_schema(target);
+      require_superusers_objects(target);
+      require_safe_dependencies(name);
     } else {
       List *schema = query(
           "SELECT extnamespace FROM pg_extension WHERE extname = $1", name);
+      Oid current;
 
-      require_superusers_schema(atooid((char *)linitial(schema)));
+      /* Another session can have dropped it since it was looked up. */
+      if (schema == NIL)
+        ereport(ERROR, (errcode(ERRCODE_UNDEFINED_OBJECT),
+                        errmsg("extension \"%s\" does not exist", name)));
+      current = atooid((char *)linitial(schema));
+      require_superusers_members(name);
+      require_superusers_schema(current);
+      require_superusers_objects(current);
       require_safe_dependencies(name);
       require_no_temporary_objects();
     }
@@ -321,6 +397,10 @@ bool origin_handle_extension_stmt(Node *stmt, const utility_hook_args *args,
              errmsg("DROP EXTENSION ... CASCADE is not allowed for \"%s\"",
                     (char *)linitial(names)),
              errhint("Drop what depends on it first.")));
+
+  if (elevate && IsA(stmt, DropStmt))
+    foreach (lc, names)
+      require_superusers_members((char *)lfirst(lc));
 
   if (elevate)
     RUN_ELEVATED(NULL, run_prev_utility_hook(&run));
