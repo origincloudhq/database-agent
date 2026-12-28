@@ -17,12 +17,11 @@ it runs next to customers' data: anyone can read what it does.
 
 The agent is built in parts. This is the first: the `Engine` interface, its PostgreSQL
 implementation (`initialize`, `start`, `stop`, `apply_parameters`, `set_admin_hash`,
-`status`, `set_certificate`, `serves_certificate`, `measure`), continuous archiving of the
-log, and the images for PostgreSQL 18 and 19. Base backups and restore are not there yet.
-The other methods of the interface
-are declared and answer "not implemented yet". The agent's client of the database
-service is there too; without a service configured, a configuration file and a few
-commands drive it.
+`status`, `set_certificate`, `serves_certificate`, `measure`, `backup`), continuous
+archiving of the log, the base backups the database service asks for, and the images for
+PostgreSQL 18 and 19. Restore is not there yet. The other methods of the interface are
+declared and answer "not implemented yet". The agent's client of the database service is
+there too; without a service configured, a configuration file and a few commands drive it.
 
 ## What the agent does
 
@@ -239,6 +238,43 @@ The report has, once there is a location, `archive`:
 
 No report has the name of a bucket, a credential or text of WAL-G's or the engine's, and
 the agent's log has neither of the first two.
+
+### Base backups
+
+The service asks for every base backup, in the desired state's `backups`: an `id`, the
+`kind` (`scheduled` or `on_demand`) and `give_up_at`. The agent has no schedule of its own,
+decides nothing about how long one is kept and never deletes an object. It takes at most 8,
+one after another in the order given, with WAL-G's `backup-push --full`, into a WAL-G
+prefix of the backup's own: `scheduled/{id}/` or `on-demand/{id}/`.
+
+- **An id is taken once.** Before an attempt the agent reads the backup's `backup.json`. If
+  it is there, the backup is complete and is only reported, so neither a repeat nor a restart
+  takes it again, and nothing is remembered on the instance. An interrupted one is started
+  over under the same id; what the earlier attempt left there belongs to no backup.
+- **Before the attempt** a small object is written to `agent/`, so that a location that
+  cannot be reached is found in seconds.
+- **`complete` comes after every check**, in this order: WAL-G ended well; the backup is a
+  full one of this engine's cluster; every part is there and not empty (those WAL-G's list
+  of files names, the one with `pg_control`, and the sentinel); every segment of the log
+  from its start to its end is in `log/`; for `on_demand`, those segments and the
+  timeline's history file are copied into the backup's own prefix, so that it can be
+  restored from there alone. Last, `backup.json` is written and read back. That the engine
+  starts from the backup is not checked: only a restore shows it.
+- **A failed attempt is repeated**, after 1 second and then twice as long each time, at most
+  a minute, until `give_up_at`. Then the backup is `failed`, with the reason of the last
+  attempt, or `timed_out`. While another bucket is named (`location_changed`), or the data
+  is missing, every backup asked for is `failed` at once; so is one of an unknown `kind` or
+  with an `id` that is not 1 to 64 letters, digits and hyphens.
+- **One that is left out** of `backups` is no longer reported, and its attempt is ended.
+  A complete one is kept.
+- **Bounds.** A call for one object, a listing or a check has 20 seconds, one for a segment
+  of the log 60, and `backup-push` until `give_up_at`. A call ends with every process it
+  started, also when the engine or the agent stops, so no two attempts run at once. Storage
+  that hangs, refuses or is away holds up neither the database, the reports nor a stop.
+
+The reports' `backups` hold each id's `state` (`waiting`, `running`, `complete` or
+`failed`), its times, `size_bytes` and, as a code, the `reason`. A change of a state is
+reported at once, at most every two seconds.
 
 ### Measurements
 

@@ -7,7 +7,7 @@
 mod admin;
 mod certificate;
 
-use crate::backup::{self, Archive, ArchiveReport};
+use crate::backup::{self, Archive, ArchiveReport, BackupReport, Backups};
 use crate::config::Config;
 use crate::engine::{ApplyOutcome, Engine, Parameters, RunState};
 use crate::error::{Error, Result};
@@ -66,12 +66,14 @@ pub fn run(settings: &Settings, signals: &Signals) -> Result<i32> {
     let admin = config.admin_hash()?;
     let mut engine = select_engine(settings, &config, signals.stop_flag())?;
     let archive = Archive::open(settings, engine.wal_dir())?;
+    let backups = Backups::new(archive.clone());
     let mut service = Service::start(
         settings,
         &config,
         signals,
         engine.failed_logins(),
         archive.clone(),
+        backups,
     )?;
     if service.is_some() && !config.parameters.is_empty() {
         log::info("the parameters come from the database service: the file's are not read");
@@ -172,6 +174,15 @@ fn run_engine(
             // Here and not in the sampler, which may be busy at this moment.
             if let Some(service) = service {
                 service.count_the_engine_from_now(&engine.failed_logins());
+                // Only the service asks for base backups.
+                backup::take_backups(
+                    service.backups.clone(),
+                    settings.clone(),
+                    // Only the metadata service's address is wanted of it.
+                    Config::load(&settings.config_path).unwrap_or_default(),
+                    select_engine(settings, config, Arc::default())?,
+                    signals.stop_flag(),
+                );
             }
         }
         Err(Error::Interrupted) => return finish(engine),
@@ -298,6 +309,7 @@ struct Service {
     major: String,
     seen: u64,
     archive: Arc<Archive>,
+    backups: Arc<Backups>,
     /// Parameters the engine refused: not tried again until they change.
     refused: Option<Parameters>,
     /// The last desired state seen was for another version.
@@ -311,6 +323,7 @@ impl Service {
         signals: &Signals,
         failed_logins: Arc<AtomicU64>,
         archive: Arc<Archive>,
+        backups: Arc<Backups>,
     ) -> Result<Option<Self>> {
         let Some(service) = &config.service else {
             return Ok(None);
@@ -331,6 +344,7 @@ impl Service {
             version: None,
             sampler,
             archive: archive.clone(),
+            backups: backups.clone(),
         };
         let certificate = ServedCertificate::start(
             Client::new(service, REQUEST_TIMEOUT)?,
@@ -354,6 +368,7 @@ impl Service {
             major: settings.major.to_string(),
             seen: 0,
             archive,
+            backups,
             refused: None,
             other_version: false,
         }))
@@ -375,14 +390,15 @@ impl Service {
             .is_some_and(|d| self.is_for_this_image(&d))
     }
 
-    /// Takes in the backup location of the last desired state read, and leaves
-    /// the rest of it for `apply`.
+    /// Takes in the backup location and the backups of the last desired state
+    /// read, and leaves the rest of it for `apply`.
     fn take_location(&mut self) {
         let mut seen = self.seen;
         if let Some(desired) = self.handle.newer_than(&mut seen)
             && self.is_for_this_image(&desired)
         {
             self.archive.desire(desired.backup_location.as_ref());
+            self.backups.desire(&desired.backups);
         }
     }
 
@@ -410,6 +426,7 @@ impl Service {
             return;
         }
         self.archive.desire(desired.backup_location.as_ref());
+        self.backups.desire(&desired.backups);
         self.admin.desire(desired.admin.as_ref());
         let parameters = desired.parameter_texts();
         if self.refused.as_ref() == Some(&parameters) {
@@ -445,11 +462,16 @@ struct Observer {
     version: Option<String>,
     sampler: Sampler,
     archive: Arc<Archive>,
+    backups: Arc<Backups>,
 }
 
 impl Source for Observer {
     fn archive(&mut self) -> Option<ArchiveReport> {
         self.archive.report()
+    }
+
+    fn backups(&mut self) -> Option<Vec<BackupReport>> {
+        self.backups.report()
     }
 
     fn request_measurements(&mut self) {
@@ -527,13 +549,7 @@ fn reap_orphans() {
     if unsafe { libc::getpid() } != 1 {
         return;
     }
-    // Another thread runs a program: its status is not ours to take. Next time.
-    let Ok(_none_running) = proc::CHILDREN.try_write() else {
-        return;
-    };
     // The engine's own status is read by `try_wait` before this runs; what is
-    // left here belongs to no one.
-    let mut status = 0;
-    // SAFETY: waitpid with WNOHANG and a valid out pointer.
-    while unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) } > 0 {}
+    // left to take belongs to no one.
+    proc::reap_orphans();
 }

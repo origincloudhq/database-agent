@@ -118,6 +118,21 @@ impl Archive {
         }
     }
 
+    /// The desired state names another bucket than the database's.
+    pub(super) fn has_other_bucket(&self) -> bool {
+        self.state().other_bucket
+    }
+
+    pub(super) fn is_data_missing(&self) -> bool {
+        self.state().data_missing
+    }
+
+    /// Whether the closed segment `name` is still to be archived: the engine
+    /// archives in order, so one is as long as an older one waits.
+    pub(super) fn awaits(&self, name: &str) -> bool {
+        self.waiting().iter().any(|w| w.name.as_str() <= name)
+    }
+
     /// The volume lacks the data of a database that has run.
     pub fn set_data_missing(&self) {
         self.state().data_missing = true;

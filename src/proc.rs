@@ -4,7 +4,7 @@ use crate::error::{Error, Result};
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{PoisonError, RwLock, RwLockReadGuard};
+use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -15,6 +15,55 @@ pub static CHILDREN: RwLock<()> = RwLock::new(());
 
 fn running() -> RwLockReadGuard<'static, ()> {
     CHILDREN.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The leaders of the groups not yet waited for. A call of `run_group` may take
+/// hours, so it does not hold `CHILDREN`: the reaper leaves these alone instead.
+static GROUPS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+fn groups() -> MutexGuard<'static, Vec<u32>> {
+    GROUPS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A group's leader, listed until it has been waited for.
+struct Listed(u32);
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        groups().retain(|pid| *pid != self.0);
+    }
+}
+
+/// As process 1: takes the status of the orphans that have ended. A program this
+/// module still waits for keeps its own.
+pub fn reap_orphans() {
+    // Another thread runs a program: its status is not ours to take. Next time.
+    let Ok(_none_running) = CHILDREN.try_write() else {
+        return;
+    };
+    let groups = groups();
+    loop {
+        // SAFETY: a zeroed siginfo_t is a valid one.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer; WNOWAIT only looks.
+        let found = unsafe {
+            libc::waitid(
+                libc::P_ALL,
+                0,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        // SAFETY: waitid filled it, or left it zeroed.
+        let pid = unsafe { info.si_pid() };
+        // A listed one is taken by its own waiter soon; the rest next time.
+        if found != 0 || pid == 0 || groups.contains(&(pid as u32)) {
+            return;
+        }
+        let mut status = 0;
+        // SAFETY: waitpid with WNOHANG and a valid out pointer.
+        unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+    }
 }
 
 pub struct Output {
@@ -89,8 +138,17 @@ fn wait(
     })
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
-    let _running = running();
-    let mut child = cmd.spawn().map_err(Error::io(format!("start {name}")))?;
+    let _running = (!group).then(running);
+    let (mut child, _listed) = {
+        // Listed before the reaper can see that it has ended.
+        let mut groups = group.then(groups);
+        let child = cmd.spawn().map_err(Error::io(format!("start {name}")))?;
+        let listed = groups.as_mut().map(|groups| {
+            groups.push(child.id());
+            Listed(child.id())
+        });
+        (child, listed)
+    };
 
     if let (Some(bytes), Some(mut pipe)) = (stdin, child.stdin.take()) {
         // The program may exit before it has read everything: its status tells.

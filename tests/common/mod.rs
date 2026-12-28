@@ -694,6 +694,15 @@ impl Stub {
             .collect()
     }
 
+    /// The uploads `hang-put` has held, as paths.
+    pub fn held_uploads(&self) -> Vec<String> {
+        docker(&["logs", &self.name])
+            .stdout
+            .lines()
+            .filter_map(|l| l.strip_prefix("s3-hung ").map(str::to_owned))
+            .collect()
+    }
+
     /// The service goes away.
     pub fn stop(&self) {
         docker(&["stop", "-t", "1", &self.name]);

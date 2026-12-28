@@ -9,6 +9,7 @@ use crate::proc;
 use crate::settings::Settings;
 use std::fmt;
 use std::fs;
+use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
 
@@ -32,8 +33,17 @@ pub fn check(settings: &Settings, backup: &BackupConfig) -> Result<()> {
 #[derive(Debug)]
 pub struct Failure {
     pub reason: Reason,
-    /// What the log says beside the reason.
+    /// What the log says beside the reason. No text of WAL-G's or the engine's.
     detail: String,
+}
+
+impl Failure {
+    pub fn new(reason: Reason, detail: impl Into<String>) -> Self {
+        Failure {
+            reason,
+            detail: detail.into(),
+        }
+    }
 }
 
 impl fmt::Display for Failure {
@@ -69,30 +79,197 @@ pub fn log_holds_something(
     // A heading, then a line for each object and directory.
     call(cmd, deadline).map(|listing| {
         listing
+            .stdout
             .lines()
             .any(|line| line.starts_with("obj ") || line.starts_with("dir "))
     })
 }
 
-/// WAL-G at the location's `log/`. It gets no credential: it asks the metadata
-/// service for the instance's own.
+/// One object as a listing names it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Object {
+    /// Below the prefix.
+    pub name: String,
+    pub size: u64,
+}
+
+/// One prefix of the location, a WAL-G prefix of its own.
+pub struct Store<'a> {
+    settings: &'a Settings,
+    config: &'a Config,
+    location: &'a Location,
+    prefix: String,
+}
+
+impl<'a> Store<'a> {
+    pub fn new(
+        settings: &'a Settings,
+        config: &'a Config,
+        location: &'a Location,
+        prefix: impl Into<String>,
+    ) -> Self {
+        Store {
+            settings,
+            config,
+            location,
+            prefix: prefix.into(),
+        }
+    }
+
+    fn command(&self) -> Command {
+        location_command(self.settings, self.config, self.location, &self.prefix)
+    }
+
+    /// The text of `object`; `None` when there is none.
+    pub fn read(
+        &self,
+        object: &str,
+        deadline: &mut dyn FnMut() -> Instant,
+    ) -> std::result::Result<Option<String>, Failure> {
+        let mut cmd = self.command();
+        cmd.args(["st", "cat", object]);
+        found(call(cmd, deadline))
+    }
+
+    /// Whether `object` is there.
+    pub fn holds(
+        &self,
+        object: &str,
+        deadline: &mut dyn FnMut() -> Instant,
+    ) -> std::result::Result<bool, Failure> {
+        let mut cmd = self.command();
+        cmd.args(["st", "stat", object]);
+        found(call(cmd, deadline)).map(|stat| stat.is_some())
+    }
+
+    /// Downloads `object` as it is stored; `false` when there is none.
+    pub fn get(
+        &self,
+        object: &str,
+        file: &Path,
+        deadline: &mut dyn FnMut() -> Instant,
+    ) -> std::result::Result<bool, Failure> {
+        let mut cmd = self.command();
+        cmd.args(["st", "get", "--no-decompress", "--no-decrypt", object])
+            .arg(file);
+        found(call(cmd, deadline)).map(|done| done.is_some())
+    }
+
+    /// Uploads `file` as `object`, as it is.
+    pub fn put(
+        &self,
+        file: &Path,
+        object: &str,
+        deadline: &mut dyn FnMut() -> Instant,
+    ) -> std::result::Result<(), Failure> {
+        let mut cmd = self.command();
+        cmd.args(["st", "put", "-f", "--no-compress"])
+            .arg(file)
+            .arg(object);
+        call(cmd, deadline).map(drop)
+    }
+
+    /// Every object under the prefix.
+    pub fn list(
+        &self,
+        deadline: &mut dyn FnMut() -> Instant,
+    ) -> std::result::Result<Vec<Object>, Failure> {
+        let mut cmd = self.command();
+        cmd.args(["st", "ls", "-r"]);
+        call(cmd, deadline).map(|listing| objects(&listing.stdout))
+    }
+
+    /// A full base backup of the data directory `data`, into the prefix.
+    /// `engine` is what WAL-G needs to reach the engine. Returns WAL-G's name
+    /// for the backup.
+    pub fn backup_push(
+        &self,
+        data: &Path,
+        engine: &[(&str, String)],
+        deadline: &mut dyn FnMut() -> Instant,
+    ) -> std::result::Result<String, Failure> {
+        let mut cmd = self.command();
+        cmd.envs(engine.iter().map(|(name, value)| (name, value)))
+            // Enough for an instance's disk, and little of its memory.
+            .env("WALG_UPLOAD_CONCURRENCY", "4")
+            .args(["backup-push", "--full"])
+            .arg(data);
+        let out = call(cmd, deadline)?;
+        pushed_name(&out.stderr)
+            .ok_or_else(|| Failure::new(Reason::Incomplete, "wal-g named no backup it wrote"))
+    }
+}
+
+/// The name in WAL-G's line "Wrote backup with name <name> to storage ..".
+fn pushed_name(stderr: &str) -> Option<String> {
+    let after = stderr.rsplit_once("Wrote backup with name ")?.1;
+    let name = after.split_whitespace().next()?;
+    name.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        .then(|| name.to_owned())
+}
+
+/// The objects of `st ls`: a type, a size, the time in four words, the name.
+fn objects(listing: &str) -> Vec<Object> {
+    listing
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            if words.next()? != "obj" {
+                return None;
+            }
+            let size = words.next()?.parse().ok()?;
+            let name = words.nth(4)?.to_owned();
+            Some(Object { name, size })
+        })
+        .collect()
+}
+
+/// `None` for a call that failed because the object is not there, which is
+/// no failure of the storage.
+fn found(
+    result: std::result::Result<Said, Failure>,
+) -> std::result::Result<Option<String>, Failure> {
+    match result {
+        Ok(said) => Ok(Some(said.stdout)),
+        Err(e) if e.detail == NOT_FOUND => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// WAL-G at the location's `log/`.
 fn log_command(settings: &Settings, config: &Config, location: &Location) -> Command {
-    let mut cmd = bare_command(settings);
-    cmd.env("WALG_S3_PREFIX", format!("s3://{}/log", location.bucket))
-        .env("AWS_ENDPOINT", &location.endpoint)
-        .env("AWS_REGION", &location.region)
-        .env("AWS_S3_FORCE_PATH_STYLE", "true")
-        // Object storage that is S3's in the rest need not take the SDK's
-        // checksums, which change what is uploaded.
-        .env("AWS_REQUEST_CHECKSUM_CALCULATION", "when_required")
-        .env("AWS_RESPONSE_CHECKSUM_VALIDATION", "when_required")
-        // Little of the bounded time goes into repeats: the failure says why.
-        .env("S3_MAX_RETRIES", "2")
-        .env("WALG_PREVENT_WAL_OVERWRITE", "true")
+    let mut cmd = location_command(settings, config, location, "log");
+    cmd.env("WALG_PREVENT_WAL_OVERWRITE", "true")
         // Only the file the engine asks for: its own marks say what is
         // archived.
         .env("WALG_UPLOAD_CONCURRENCY", "1")
         .env("TOTAL_BG_UPLOADED_LIMIT", "0");
+    cmd
+}
+
+/// WAL-G at a prefix of the location. It gets no credential: it asks the
+/// metadata service for the instance's own.
+fn location_command(
+    settings: &Settings,
+    config: &Config,
+    location: &Location,
+    prefix: &str,
+) -> Command {
+    let mut cmd = bare_command(settings);
+    cmd.env(
+        "WALG_S3_PREFIX",
+        format!("s3://{}/{prefix}", location.bucket),
+    )
+    .env("AWS_ENDPOINT", &location.endpoint)
+    .env("AWS_REGION", &location.region)
+    .env("AWS_S3_FORCE_PATH_STYLE", "true")
+    // Object storage that is S3's in the rest need not take the SDK's
+    // checksums, which change what is uploaded.
+    .env("AWS_REQUEST_CHECKSUM_CALCULATION", "when_required")
+    .env("AWS_RESPONSE_CHECKSUM_VALIDATION", "when_required")
+    // Little of the bounded time goes into repeats: the failure says why.
+    .env("S3_MAX_RETRIES", "2");
     if let Some(service) = &config.service {
         cmd.env(
             "AWS_EC2_METADATA_SERVICE_ENDPOINT",
@@ -106,23 +283,33 @@ fn log_command(settings: &Settings, config: &Config, location: &Location) -> Com
     cmd
 }
 
+/// What a call that succeeded printed.
+struct Said {
+    stdout: String,
+    stderr: String,
+}
+
+const NOT_FOUND: &str = "there is no such object";
+
 /// Runs a call at the location and returns what it printed.
-fn call(
-    cmd: Command,
-    deadline: &mut dyn FnMut() -> Instant,
-) -> std::result::Result<String, Failure> {
-    let failure = |reason, detail: String| Failure { reason, detail };
+fn call(cmd: Command, deadline: &mut dyn FnMut() -> Instant) -> std::result::Result<Said, Failure> {
     match proc::run_group(cmd, deadline) {
-        Ok(Some(out)) if out.status.success() => Ok(out.stdout),
-        Ok(Some(out)) => Err(failure(
+        Ok(Some(out)) if out.status.success() => Ok(Said {
+            stdout: out.stdout,
+            stderr: out.stderr,
+        }),
+        Ok(Some(out)) if out.stderr.contains("' not found in storage") => {
+            Err(Failure::new(Reason::Internal, NOT_FOUND))
+        }
+        Ok(Some(out)) => Err(Failure::new(
             reason_of(&out.stderr),
             format!("wal-g ended with {}", out.status),
         )),
-        Ok(None) => Err(failure(
+        Ok(None) => Err(Failure::new(
             Reason::StorageUnreachable,
-            "wal-g did not finish in time".into(),
+            "wal-g did not finish in time",
         )),
-        Err(e) => Err(failure(Reason::Internal, e.to_string())),
+        Err(e) => Err(Failure::new(Reason::Internal, e.to_string())),
     }
 }
 
@@ -305,6 +492,30 @@ mod tests {
         ] {
             assert_eq!(reason_of(message), reason, "{message}");
         }
+    }
+
+    #[test]
+    fn a_listing_and_the_name_of_a_backup_are_read() {
+        let listing = "type size last modified name\n\
+             obj  476  2026-12-28 20:47:15.123104262 +0000 UTC basebackups_005/base_1.json  \n\
+             obj  8    2026-12-28 20:49:28 +0000 UTC backup.json  \n\
+             dir  0    0001-01-01 00:00:00 +0000 UTC /base_1/ \n";
+        let names: Vec<(String, u64)> = objects(listing)
+            .into_iter()
+            .map(|o| (o.name, o.size))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("basebackups_005/base_1.json".into(), 476),
+                ("backup.json".into(), 8),
+            ]
+        );
+        assert_eq!(
+            pushed_name("INFO: 2026 Wrote backup with name base_03 to storage default\n"),
+            Some("base_03".into())
+        );
+        assert_eq!(pushed_name("INFO: nothing\n"), None);
     }
 
     #[test]

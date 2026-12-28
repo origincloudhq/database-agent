@@ -10,9 +10,10 @@ use crate::certificate::Certificate;
 use crate::error::{Error, Result};
 use crate::measure::EngineReading;
 use crate::scram::ScramVerifier;
+use crate::walg::{Failure, Store};
 use serde::Serialize;
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The customer's parameters, in the engine's own names.
 pub type Parameters = BTreeMap<String, String>;
@@ -68,6 +69,37 @@ pub enum ReplicationRole {
     Standby,
 }
 
+/// When a call at the backup location has to be over, asked while it runs.
+pub type Deadline<'a> = dyn FnMut(Call) -> Instant + 'a;
+
+/// Which bound of a call holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Call {
+    /// One small object, a listing, a check.
+    Small,
+    /// One segment of the log, either way.
+    Segment,
+    /// A base backup, either way.
+    BaseBackup,
+}
+
+/// A base backup the engine has taken.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaseBackup {
+    /// WAL-G's name for it.
+    pub name: String,
+    /// The first and the last segment of the log it needs.
+    pub log_from: String,
+    pub log_to: String,
+    /// The end of the backup, rounded up to a full second, in seconds since
+    /// 1970.
+    pub restorable_from: u64,
+    /// What its objects take up.
+    pub size_bytes: u64,
+    /// The size of the data directory.
+    pub data_bytes: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoreTarget {
     pub backup: String,
@@ -106,9 +138,14 @@ pub trait Engine {
     fn rejoin(&mut self) -> Result<()> {
         Err(Error::NotImplemented("rejoin"))
     }
-    fn backup(&mut self) -> Result<()> {
-        Err(Error::NotImplemented("backup"))
-    }
+    /// Takes a full base backup of the running engine into `store`, and checks
+    /// that it is one of this cluster and that every part of it is there. The
+    /// log it needs is the caller's to check.
+    fn backup(
+        &mut self,
+        store: &Store,
+        deadline: &mut Deadline,
+    ) -> std::result::Result<BaseBackup, Failure>;
     fn restore(&mut self, _target: &RestoreTarget) -> Result<()> {
         Err(Error::NotImplemented("restore"))
     }

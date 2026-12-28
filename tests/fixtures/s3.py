@@ -1,9 +1,12 @@
 # A stand-in for object storage, over https: path-style PutObject, GetObject,
-# HeadObject, ListObjects and ListObjectsV2, and no delete, ever. It takes only
+# HeadObject, ListObjects, ListObjectsV2 and multipart uploads, and no delete,
+# ever. It takes only
 # requests signed with the instance's credentials (tests/fixtures/stub.py).
 #
 # What it does is in the file /tmp/s3-mode, when there is one: `refuse` answers
-# 403, `hang` does not answer.
+# 403, `hang` does not answer. `drop:<text>` takes an upload whose path holds
+# <text> and keeps nothing; `hang-put:<text>` holds such an upload until the mode
+# changes, prints `s3-hung <path>`, and then fails it.
 # Each request is printed as `s3 <method> <path> <status>`.
 import hashlib
 import http.server
@@ -11,12 +14,15 @@ import os
 import ssl
 import time
 import urllib.parse
+import uuid
 from email.utils import formatdate
 from xml.sax.saxutils import escape
 
 ACCESS_KEY = "STUBACCESSKEYID"
 TOKEN = "stub-session-token"
 ROOT = "/tmp/s3"
+# The parts of the uploads that are not complete.
+uploads = {}
 
 
 def mode():
@@ -66,6 +72,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return True
         return False
 
+    def held(self):
+        how, _, text = mode().partition(":")
+        if how != "hang-put" or text not in urllib.parse.unquote(self.path):
+            return False
+        print("s3-hung %s" % urllib.parse.unquote(self.path), flush=True)
+        while mode() == "hang-put:" + text:
+            time.sleep(0.1)
+        self.error(503, "SlowDown")
+        return True
+
+    def dropped(self):
+        how, _, text = mode().partition(":")
+        return how == "drop" and text in urllib.parse.unquote(self.path)
+
     def target(self):
         url = urllib.parse.urlsplit(self.path)
         bucket, _, key = urllib.parse.unquote(url.path).lstrip("/").partition("/")
@@ -73,16 +93,43 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_PUT(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
-        if self.refused():
+        if self.refused() or self.held():
             return
         bucket, key, query = self.target()
-        # The SDK names the operation in the query; a part of an upload is not taken.
+        etag = [("ETag", '"%s"' % hashlib.md5(body).hexdigest())]
+        if "partNumber" in query:
+            part = (query["uploadId"][0], int(query["partNumber"][0]))
+            uploads[part] = body
+            return self.answer(200, headers=etag)
+        # The SDK names the operation in the query.
         if set(query) - {"x-id"}:
             return self.error(501, "NotImplemented")
+        if not self.dropped():
+            self.keep(bucket, key, body)
+        self.answer(200, headers=etag)
+
+    def keep(self, bucket, key, body):
         os.makedirs(os.path.join(ROOT, bucket), exist_ok=True)
         with open(stored(bucket, key), "wb") as f:
             f.write(body)
-        self.answer(200, headers=[("ETag", '"%s"' % hashlib.md5(body).hexdigest())])
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if self.refused():
+            return
+        bucket, key, query = self.target()
+        if "uploads" in query:
+            body = "<InitiateMultipartUploadResult><Bucket>%s</Bucket><Key>%s</Key><UploadId>%s</UploadId></InitiateMultipartUploadResult>" % (escape(bucket), escape(key), uuid.uuid4().hex)
+        elif "uploadId" in query:
+            upload = query["uploadId"][0]
+            parts = sorted(p for p in uploads if p[0] == upload)
+            if not self.dropped():
+                self.keep(bucket, key, b"".join(uploads.pop(p) for p in parts))
+            body = "<CompleteMultipartUploadResult><Key>%s</Key><ETag>\"multipart\"</ETag></CompleteMultipartUploadResult>" % escape(key)
+        else:
+            # DeleteObjects is a POST.
+            return self.error(403, "AccessDenied")
+        self.answer(200, body.encode(), [("Content-Type", "application/xml")])
 
     def do_GET(self):
         if self.refused():
@@ -140,8 +187,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.error(403, "AccessDenied")
 
     do_DELETE = refuse_delete
-    # DeleteObjects is a POST.
-    do_POST = refuse_delete
 
     def log_message(self, *args):
         pass

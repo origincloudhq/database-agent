@@ -1,5 +1,6 @@
-//! The database's backups, in a bucket of its own. So far: the engine's log,
-//! archived continuously under `log/`.
+//! The database's backups, in a bucket of its own: the engine's log, archived
+//! continuously under `log/`, and the base backups the service asks for, each
+//! under a prefix of its own (`jobs`, and `attempt` for one of them).
 //!
 //! PostgreSQL's `archive_command` is this agent (`push`), which does nothing
 //! until the database service has named a location; so the engine archives from
@@ -11,11 +12,14 @@
 //! WAL-G's is in a report, and none of the first two in the log.
 
 mod archive;
+mod attempt;
+mod jobs;
 mod location;
 mod push;
 mod reason;
 
 pub use archive::{Archive, ArchiveReport, close_segments};
+pub use jobs::{BackupReport, BackupState, Backups, DesiredBackup, take_backups};
 pub use location::Location;
 pub use push::{archive_segment, resume, stop_by};
 pub use reason::Reason;

@@ -1,6 +1,6 @@
 //! What the service's requests carry. Fields it adds later are ignored.
 
-use crate::backup::{ArchiveReport, Location};
+use crate::backup::{ArchiveReport, BackupReport, DesiredBackup, Location};
 use crate::config::ParamValue;
 use crate::engine::{Parameters, RunState};
 use crate::measure::Measurements;
@@ -19,6 +19,9 @@ pub struct DesiredState {
     pub admin: Option<DesiredAdmin>,
     /// Where the database is backed up to, once it has a location.
     pub backup_location: Option<Location>,
+    /// The base backups asked for.
+    #[serde(default)]
+    pub backups: Vec<DesiredBackup>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -58,6 +61,7 @@ impl std::fmt::Debug for DesiredState {
             .field("parameters", &self.parameters.keys().collect::<Vec<_>>())
             .field("admin", &self.admin)
             .field("backup_location", &self.backup_location)
+            .field("backups", &self.backups)
             .finish()
     }
 }
@@ -105,6 +109,9 @@ pub struct Report {
     /// The archive of the log, once the database has a backup location.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub archive: Option<ArchiveReport>,
+    /// The base backups asked for, once the database has a backup location.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backups: Option<Vec<BackupReport>>,
     /// What the agent measured, in the contract's names and integers.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub measurements: Option<Measurements>,
@@ -141,6 +148,7 @@ impl Report {
             admin_password_version: None,
             certificate_expires_at: None,
             archive: None,
+            backups: None,
             measurements: None,
         }
     }

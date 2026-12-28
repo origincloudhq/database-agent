@@ -1983,3 +1983,367 @@ fn a_database_whose_data_is_missing_gets_no_empty_one() {
     assert_eq!(c.exit_code(), 0, "{}", c.logs());
     db.assert_says_no_secret();
 }
+
+/// The `backups` the service asks for, as JSON: ids, kinds and `give_up_at`.
+fn asked(backups: &[(&str, &str, &str)]) -> String {
+    let entries: Vec<String> = backups
+        .iter()
+        .map(|(id, kind, give_up_at)| {
+            format!(r#"{{"id":"{id}","kind":"{kind}","give_up_at":"{give_up_at}"}}"#)
+        })
+        .collect();
+    format!("[{}]", entries.join(","))
+}
+
+const NO_END: &str = "2099-01-01T00:00:00Z";
+
+fn soon(seconds: u64) -> String {
+    format_utc(SystemTime::now() + Duration::from_secs(seconds))
+}
+
+impl Reporting {
+    /// The desired state with the location and `backups` asked for.
+    fn ask(&self, backups: &[(&str, &str, &str)]) {
+        self.ask_at(BUCKET, backups);
+    }
+
+    fn ask_at(&self, bucket: &str, backups: &[(&str, &str, &str)]) {
+        self.stub.desire(&format!(
+            r#"{{"engine":"postgresql","engine_version":"{}","parameters":{{"statement_timeout":"1s"}},"backup_location":{{"endpoint":"{STORAGE}","region":"r1","bucket":"{bucket}"}},"backups":{}}}"#,
+            major(),
+            asked(backups)
+        ));
+    }
+
+    /// The entry of `id` in the last report.
+    fn backup(&self, id: &str) -> Option<Value> {
+        let report = self.stub.reports().pop()?;
+        serde_json::from_str::<Value>(&report).unwrap()["backups"]
+            .as_array()?
+            .iter()
+            .find(|b| b["id"] == id)
+            .cloned()
+    }
+
+    fn wait_backup(&self, id: &str, state: &str) -> Value {
+        let deadline = std::time::Instant::now() + Duration::from_secs(180);
+        loop {
+            if let Some(backup) = self.backup(id).filter(|b| b["state"] == state) {
+                return backup;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{id} is not {state}: {:?}\n{:#?}\n{}",
+                self.stub.reports().pop(),
+                self.stub.storage_requests(),
+                self.c.logs()
+            );
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
+    /// The keys of the bucket.
+    fn keys(&self) -> Vec<String> {
+        let out = self.stub.python(
+            "import sys; sys.path.insert(0, '/stub'); import s3; print('\\n'.join(s3.keys(sys.argv[1])))",
+            &[BUCKET],
+        );
+        assert!(out.ok, "{}", out.stderr);
+        out.stdout.lines().map(str::to_owned).collect()
+    }
+
+    /// How often an upload of a key that holds `part` was taken.
+    fn taken(&self, part: &str) -> usize {
+        self.stub
+            .storage_requests()
+            .iter()
+            .filter(|r| r.starts_with("PUT ") && r.contains(part) && r.ends_with(" 200"))
+            .count()
+    }
+
+    fn walg_runs(&self) -> bool {
+        docker(&["top", &self.c.name])
+            .stdout
+            .contains("wal-g backup-push")
+    }
+
+    fn wait_held(&self, count: usize) {
+        until("an upload is held", &self.c, || {
+            self.stub.held_uploads().len() > count
+        });
+    }
+}
+
+/// Restores the on-demand backup `id` from its own prefix alone, in the agent's
+/// container, and returns what `sql` says there.
+fn restored(c: &Container, id: &str, name: &str, sql: &str) -> String {
+    let script = format!(
+        r#"set -e
+export WALG_S3_PREFIX=s3://{BUCKET}/on-demand/{id} AWS_ENDPOINT={STORAGE} AWS_REGION=r1
+export AWS_S3_FORCE_PATH_STYLE=true AWS_EC2_METADATA_SERVICE_ENDPOINT=http://stub:8080
+export SSL_CERT_FILE=/stub-ca.pem
+bin=/usr/lib/postgresql/{major}/bin
+d=$(mktemp -d /tmp/restore.XXXXXX)
+/usr/local/bin/wal-g backup-fetch $d/data {name} >&2
+cat > $d/data/postgresql.conf <<C
+listen_addresses = ''
+max_connections = 1000
+max_worker_processes = 100
+max_wal_senders = 100
+max_prepared_transactions = 100
+max_locks_per_transaction = 1024
+unix_socket_directories = '$d'
+restore_command = '/usr/local/bin/wal-g wal-fetch %f %p'
+recovery_target = 'immediate'
+recovery_target_action = 'promote'
+C
+echo 'local all all trust' > $d/data/pg_hba.conf
+: > $d/data/pg_ident.conf
+rm -f $d/data/postgresql.auto.conf
+rm -rf $d/data/conf.d
+touch $d/data/recovery.signal
+$bin/pg_ctl -D $d/data -l $d/log -w start >&2 || {{ cat $d/log >&2; exit 1; }}
+$bin/psql -h $d -U postgres -d postgres -Atc "{sql}"
+$bin/pg_ctl -D $d/data -m immediate stop >&2
+rm -rf $d
+"#,
+        major = major()
+    );
+    let out = docker_stdin(
+        &["exec", "-i", "-u", "postgres", &c.name, "sh"],
+        Some(&script),
+    );
+    assert!(out.ok, "the restore failed: {}", out.stderr);
+    out.stdout.trim().to_owned()
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn each_backup_asked_for_is_taken_once_and_an_on_demand_one_stands_alone() {
+    let db = Reporting::start();
+    let c = &db.c;
+    db.next();
+    // More than one part of an upload.
+    assert!(c
+        .superuser_sql("CREATE TABLE t AS SELECT i, sha256(i::text::bytea) || sha256((-i)::text::bytea) AS noise FROM generate_series(1, 500000) i")
+        .ok);
+    let both = [
+        ("daily-1", "scheduled", NO_END),
+        ("mine-1", "on_demand", NO_END),
+    ];
+    db.ask(&both);
+    let daily = db.wait_backup("daily-1", "complete");
+    let mine = db.wait_backup("mine-1", "complete");
+    for backup in [&daily, &mine] {
+        for field in ["started_at", "restorable_from", "completed_at"] {
+            assert!(backup[field].is_string(), "{backup}");
+        }
+        assert!(backup["size_bytes"].as_u64() > Some(1_000_000), "{backup}");
+        assert!(backup.get("reason").is_none(), "{backup}");
+    }
+    let reports = db.stub.reports().join("\n");
+    assert!(reports.contains(r#""state":"running""#), "{reports}");
+
+    let keys = db.keys();
+    assert!(keys.contains(&"scheduled/daily-1/backup.json".to_owned()));
+    assert!(keys.contains(&"agent/check".to_owned()));
+    assert!(
+        !keys
+            .iter()
+            .any(|k| k.starts_with("scheduled/daily-1/wal_005/")),
+        "{keys:?}"
+    );
+    assert!(
+        keys.iter()
+            .any(|k| k.starts_with("on-demand/mine-1/wal_005/")),
+        "{keys:?}"
+    );
+
+    let record = db.stub.python(
+        "import sys; print(open('/tmp/s3/' + sys.argv[1] + '/on-demand%2Fmine-1%2Fbackup.json').read())",
+        &[BUCKET],
+    );
+    let record: Value = serde_json::from_str(&record.stdout).unwrap();
+    assert_eq!(record["id"], "mine-1");
+    assert_eq!(record["kind"], "on_demand");
+    assert_eq!(record["engine_version"], major().to_string());
+    assert!(record["data_bytes"].as_u64() > Some(1_000_000), "{record}");
+    let name = record["name"].as_str().unwrap();
+    // The log in `log/` is not asked for.
+    assert_eq!(
+        restored(c, "mine-1", name, "SELECT count(*) FROM t"),
+        "500000"
+    );
+
+    // Neither a repeat nor a restart takes one again.
+    let sentinels = db.taken("_backup_stop_sentinel.json");
+    assert_eq!(sentinels, 2);
+    c.stop();
+    c.start();
+    c.wait_runs(2);
+    let skip = db.stub.reports().len();
+    db.stub
+        .wait_report(skip, &[r#""id":"daily-1","state":"complete""#]);
+    assert_eq!(db.wait_backup("daily-1", "complete"), daily);
+    assert_eq!(db.wait_backup("mine-1", "complete"), mine);
+    assert_eq!(db.taken("_backup_stop_sentinel.json"), sentinels);
+    assert_eq!(db.taken("backup.json"), 2);
+
+    // Read by the service, and left out: it is kept, and not reported.
+    db.ask(&[]);
+    until("no backups", c, || db.backup("daily-1").is_none());
+    assert!(
+        db.keys()
+            .contains(&"scheduled/daily-1/backup.json".to_owned())
+    );
+    db.assert_says_no_secret();
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn a_backup_that_lacks_something_is_not_complete() {
+    let db = Reporting::start();
+    let c = &db.c;
+    db.next();
+    db.ask(&[]);
+    db.wait_archive("an archived log", all_archived);
+    for (id, kind, dropped, reason) in [
+        ("no-part", "scheduled", "part_001", "incomplete"),
+        ("no-control", "scheduled", "pg_control", "incomplete"),
+        (
+            "no-sentinel",
+            "scheduled",
+            "_backup_stop_sentinel",
+            "incomplete",
+        ),
+        ("no-log", "scheduled", "log/wal_005/", "log_missing"),
+        ("no-log-2", "on_demand", "log/wal_005/", "log_missing"),
+        (
+            "no-copy",
+            "on_demand",
+            "on-demand/no-copy/wal_005/",
+            "log_missing",
+        ),
+    ] {
+        db.stub.storage(&format!("drop:{dropped}"));
+        db.ask(&[(id, kind, &soon(25))]);
+        let failed = db.wait_backup(id, "failed");
+        assert_eq!(failed["reason"], reason, "{id}: {}", c.logs());
+        assert!(failed.get("completed_at").is_none(), "{failed}");
+        assert_eq!(db.taken(&format!("{id}/backup.json")), 0);
+    }
+    db.stub.storage("");
+    db.assert_says_no_secret();
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn a_kill_at_any_step_of_a_backup_is_made_good_by_the_next_start() {
+    let db = Reporting::start();
+    let c = &db.c;
+    db.next();
+    let mut runs = 1;
+    for (n, step) in [
+        "part_001",
+        "pg_control",
+        "_backup_stop_sentinel",
+        "wal_005",
+        "backup.json",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let id = format!("killed-{n}");
+        let held = db.stub.held_uploads().len();
+        // Only this backup's uploads: the archive goes on.
+        let text = match *step {
+            "wal_005" => format!("on-demand/{id}/wal_005"),
+            "backup.json" => format!("{id}/backup.json"),
+            step => step.to_owned(),
+        };
+        db.stub.storage(&format!("hang-put:{text}"));
+        db.ask(&[(&id, "on_demand", NO_END)]);
+        db.wait_held(held);
+        c.kill();
+        db.stub.storage("");
+        c.start();
+        runs += 1;
+        c.wait_runs(runs);
+        db.wait_backup(&id, "complete");
+        assert_eq!(db.taken(&format!("{id}/backup.json")), 1, "{step}");
+    }
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn a_backup_that_cannot_be_taken_is_retried_ended_or_failed_and_holds_nothing_up() {
+    let db = Reporting::start();
+    let c = &db.c;
+    db.next();
+    db.ask(&[]);
+    db.wait_archive("an archived log", all_archived);
+
+    // Refused: repeated, then given up.
+    db.stub.storage("refuse");
+    db.ask(&[("refused", "scheduled", &soon(20))]);
+    until("a reason while it waits", c, || {
+        db.backup("refused")
+            .is_some_and(|b| b["state"] == "waiting" && b["reason"] == "storage_refused")
+    });
+    let failed = db.wait_backup("refused", "failed");
+    assert_eq!(failed["reason"], "storage_refused");
+
+    // Storage that hangs in the middle: the database goes on.
+    db.stub.storage("hang-put:part_001");
+    db.ask(&[("hung", "scheduled", NO_END)]);
+    db.wait_held(0);
+    db.wait_backup("hung", "running");
+    let timed = std::time::Instant::now();
+    assert!(
+        c.superuser_sql("CREATE TABLE t (i int); SELECT count(*) FROM t")
+            .ok
+    );
+    assert!(timed.elapsed() < Duration::from_secs(10));
+    // Withdrawn: its process is ended.
+    assert!(db.walg_runs());
+    db.ask(&[]);
+    until("no backup-push", c, || !db.walg_runs());
+
+    // Ended at `give_up_at`, also one that hangs.
+    db.ask(&[("late", "scheduled", &soon(15))]);
+    let failed = db.wait_backup("late", "failed");
+    assert_eq!(failed["reason"], "timed_out");
+    assert!(!db.walg_runs());
+
+    // A stop ends one that hangs.
+    let held = db.stub.held_uploads().len();
+    db.ask(&[("stopped", "scheduled", NO_END)]);
+    db.wait_held(held);
+    let took = c.stop();
+    assert!(took < Duration::from_secs(30), "{took:?}");
+    assert_eq!(c.exit_code(), 0, "{}", c.logs());
+    db.stub.storage("");
+    c.start();
+    c.wait_runs(2);
+    db.wait_backup("stopped", "complete");
+
+    // With another bucket none can be had, also not the one that is there.
+    db.ask_at(
+        "another-bucket",
+        &[
+            ("stopped", "scheduled", NO_END),
+            ("new", "scheduled", NO_END),
+        ],
+    );
+    for id in ["stopped", "new"] {
+        let failed = db.wait_backup(id, "failed");
+        assert_eq!(failed["reason"], "location_changed");
+    }
+    assert!(
+        !db.stub
+            .storage_requests()
+            .iter()
+            .any(|r| r.contains("another-bucket"))
+    );
+    db.assert_says_no_secret();
+}

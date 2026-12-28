@@ -5,7 +5,7 @@
 use super::api::{DesiredState, Health, Report};
 use super::client::{Client, Failure};
 use super::timings::Timings;
-use crate::backup::ArchiveReport;
+use crate::backup::{ArchiveReport, BackupReport, BackupState};
 use crate::engine::RunState;
 use crate::measure::Measurements;
 use crate::time;
@@ -31,6 +31,11 @@ pub trait Source: Send {
     fn details(&mut self) -> Details;
     /// The archive of the log, for the report being sent. Must not wait.
     fn archive(&mut self) -> Option<ArchiveReport> {
+        None
+    }
+    /// The base backups asked for. Cheap, asked every second: a change of one's
+    /// state is reported at once.
+    fn backups(&mut self) -> Option<Vec<BackupReport>> {
         None
     }
     /// Asked for ahead of a report: measurements are wanted for it. Must not
@@ -161,8 +166,15 @@ pub fn spawn(
     Handle { shared }
 }
 
-/// The state, the health, the password's version and the certificate's expiry.
-type Seen = (RunState, Health, Option<String>, Option<String>);
+/// The state, the health, the password's version, the certificate's expiry and
+/// the backups' states.
+type Seen = (
+    RunState,
+    Health,
+    Option<String>,
+    Option<String>,
+    Vec<(String, BackupState)>,
+);
 
 struct Reporter {
     client: Client,
@@ -193,7 +205,7 @@ impl Reporter {
         while !self.shared.finish.load(Ordering::SeqCst) {
             let state = self.state();
             let now = Instant::now();
-            let changed = self.attempted != Some(self.seen(state));
+            let changed = Some(self.seen(state)) != self.attempted;
             let poll = now >= due;
             if measured_for != Some(due) && now + self.timings.measure_lead >= due {
                 measured_for = Some(due);
@@ -264,13 +276,19 @@ impl Reporter {
         self.shared.degraded.load(Ordering::SeqCst) || password_waits || !certified
     }
 
-    fn seen(&self, state: RunState) -> Seen {
+    fn seen(&mut self, state: RunState) -> Seen {
         let health = Report::new(self.engine.1, state, self.degraded(), None, Vec::new()).health;
         (
             state,
             health,
             self.shared.admin_version(),
             self.shared.certificate(),
+            self.source
+                .backups()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|b| (b.id, b.state))
+                .collect(),
         )
     }
 
@@ -325,6 +343,7 @@ impl Reporter {
             .certificate()
             .filter(|_| state == RunState::Running);
         report.archive = self.source.archive();
+        report.backups = self.source.backups();
         // Without the measurements, which differ from report to report.
         if self.refused.as_ref() == Some(&report) {
             return Ok(());
