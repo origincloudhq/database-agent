@@ -30,6 +30,9 @@ commands drive the agent, and nothing is backed up.
   starts PostgreSQL, keeps it running, and reaps what the engine leaves behind. If the
   engine dies without being asked, the agent exits with a non-zero code, and the
   supervisor restarts the container: an unplanned stop is an ordinary crash recovery.
+  An engine that was killed leaves its lock files, and the PID in them may be a
+  process's again in the next container. The agent removes them before it starts
+  the engine, unless a process of the engine still works in the data directory.
 - **Stops the engine itself.** On `SIGTERM` (what the supervisor sends) it writes a
   checkpoint, so that little is left to write within the grace period, then asks
   PostgreSQL for a fast shutdown (`SIGINT`): sessions are ended, so an open connection

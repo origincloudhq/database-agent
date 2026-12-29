@@ -432,6 +432,50 @@ fn an_unplanned_stop_is_a_crash_recovery_and_the_agent_exits_non_zero() {
     assert!(c.admin_sql(PASSWORD_A, "SELECT 1").ok);
 }
 
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn lock_files_that_name_a_live_process_do_not_keep_the_engine_from_starting() {
+    let c = started();
+    c.kill();
+    // A process of the engine's user, as the agent's threads are: what the
+    // engine takes for another engine, when it has the PID the killed one had.
+    let next = c.start_after(&format!(
+        r#"data=/var/lib/postgresql/{major}/data
+mkdir -p /run/postgresql
+chown postgres:postgres /run/postgresql
+setpriv --reuid=postgres --regid=postgres --clear-groups sleep 600 &
+for file in $data/postmaster.pid /run/postgresql/.s.PGSQL.5432.lock; do
+    printf '%s\n%s\n' $! $data > $file
+    chown postgres:postgres $file
+    chmod 600 $file
+done"#,
+        major = major()
+    ));
+    next.wait_runs(1);
+    assert!(next.admin_sql(PASSWORD_A, "SELECT 1").ok);
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn the_lock_file_of_an_engine_that_runs_stays() {
+    let c = started();
+    let lock = || {
+        c.superuser_sql("SELECT pg_read_file('postmaster.pid')")
+            .stdout
+    };
+    let before = lock();
+    // A second agent in the same container, on the same data directory.
+    let second = c.agent(&["run"], None);
+    assert!(!second.ok, "{}", second.stderr);
+    let said = format!("{}{}", second.stdout, second.stderr);
+    assert!(
+        said.contains(r#"lock file "postmaster.pid" already exists"#),
+        "{said}"
+    );
+    assert_eq!(lock(), before);
+    assert!(c.admin_sql(PASSWORD_A, "SELECT 1").ok);
+}
+
 /// Sets `settings` for the whole server, past the agent.
 fn alter_system(c: &Container, settings: &[&str]) {
     for setting in settings {
