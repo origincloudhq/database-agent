@@ -1,5 +1,5 @@
-//! The engine's log on its way to the agent's standard error. The agent reads
-//! it for two things: whether a start failed on the certificate or its key, and
+//! The engine's log on its way to the agent's standard error, or no further
+//! than the agent in a restore test. The agent reads it for two things: whether a start failed on the certificate or its key, and
 //! how many logins failed. It keeps nothing of a line.
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -49,6 +49,16 @@ pub struct Output {
 impl Output {
     /// Passes `log` on until it ends, and counts the failed logins in `failed`.
     pub fn forward(log: impl Read + Send + 'static, failed: Arc<AtomicU64>) -> Self {
+        Self::read(log, failed, true)
+    }
+
+    /// As `forward`, and no line leaves the agent: for an engine whose log can
+    /// quote data that is not to leave the instance.
+    pub fn withhold(log: impl Read + Send + 'static, failed: Arc<AtomicU64>) -> Self {
+        Self::read(log, failed, false)
+    }
+
+    fn read(log: impl Read + Send + 'static, failed: Arc<AtomicU64>, pass_on: bool) -> Self {
         let refused = Arc::new(AtomicBool::new(false));
         let said = refused.clone();
         let missed = Arc::new(AtomicBool::new(false));
@@ -74,7 +84,9 @@ impl Output {
                 }
                 // The log is read to its end also when it cannot be written:
                 // an engine must not wait for that.
-                let _ = std::io::stderr().write_all(&line);
+                if pass_on {
+                    let _ = std::io::stderr().write_all(&line);
+                }
                 line.clear();
             }
         });

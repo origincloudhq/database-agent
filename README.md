@@ -193,7 +193,8 @@ What the agent does with it:
   service (`/var/lib/postgresql/admin-from-service` records it).
 - The desired `backup_location` is where the database is backed up to, `backups` are the
   base backups to take, and `restore` is what a new database is filled from
-  ([backups and restore](#backups-and-restore)).
+  ([backups and restore](#backups-and-restore)). `restore_test` makes the instance test a
+  backup instead of running a database ([restore test](#restore-test)).
 - While the desired state has no `admin`, the administrator's password comes from the
   configuration file.
 
@@ -236,7 +237,8 @@ database, role, table or host, and no text of a statement or of the engine's.
   measured alone. A report that would pass 16 KiB is sent without them.
 - **What the engine did while the agent set it up is in no counter,** the failed logins of
   that time neither: the engine's counting begins when the database first runs.
-- **The engine's log passes through the agent** on its way to the container's output. Its
+- **The engine's log passes through the agent** on its way to the container's output
+  (not in a [restore test](#restore-test)). Its
   lines begin with the time, the process and the `SQLSTATE`, then, for a session, what it
   is doing in brackets and `user@database`. A failed login is a line of class 28 of a
   session in `[authentication]` or `[startup]`; the agent counts it and keeps nothing else
@@ -445,6 +447,64 @@ A restore keeps the source's prepared transactions. If the new database's
 `max_prepared_transactions` is less than their number, the engine does not start until the
 parameter is raised.
 
+### Restore test
+
+A desired state's `restore_test` restores a backup only to check it and reports a verdict,
+in an instance made for it alone. It has the fields of a `restore` and its own `id`. The
+instance never has a database: nothing else in the answer is used, so no password is set,
+no certificate asked for, nothing archived and nothing written to the source's location.
+The engine listens on a local socket alone, from its first start to its last, and nothing
+that came with the data runs: no event trigger, subscription, autovacuum or preloaded
+library, and no setting stored for a role or a database.
+
+**The steps.** Only on an empty volume, on which the agent first notes whose test it is.
+It fetches the backup and replays the log as a [restore](#restore) does, and in between
+looks for every file the backup's own list names. Then it replaces the source's
+configuration, stops the engine cleanly and checks the data by itself, never against the
+source:
+
+| Expected | Else |
+| --- | --- |
+| The engine starts on the restored data | `engine_unavailable` |
+| It is the source's cluster (`cluster` of `backup.json`) | `wrong_data` |
+| Its newest mark is no older than `mark` of `backup.json`, and at most a minute newer than `until` (without it, the backup's `restorable_from`) | `wrong_data` |
+| Every database has its directory, every table and index its files | `files_missing` |
+| Every page's checksum is right where the cluster has checksums, and every table is read to its end | `data_damaged` |
+| A row written to the agent's own database is there after another restart | `write_failed` |
+
+A backup whose `backup.json` has no `cluster` or `mark` is tested without what needs it.
+Views, partitioned and foreign tables, temporary tables and a database left invalid by an
+interrupted `DROP DATABASE` are not expected to have files. What a test cannot show: that
+the source had stored what was meant, and damage that keeps a page's checksum right.
+
+**The report** of such an instance has `state`, `health` and `restore_test`, and nothing
+else: the `id`, the `state` (`fetching`, `recovering`, `checking`, then `passed` or
+`failed`), `started_at`, `progress_at`, `recovered_at`, `completed_at`, `data_until` (the
+newest mark), `data_bytes` and, as a code, the `reason`. `state` is `starting` until the
+verdict and `stopped` after it, never `running`. No name or value of the data is in a
+report or in the agent's log. The engine's and WAL-G's output can quote the data, so in a
+test neither is passed on to the container's output, and the agent does not keep it.
+
+`files_missing`, `wrong_data`, `data_damaged` and the reasons that no repeat of a restore
+helps with fail a test at once; any other is tried again until `give_up_at`, and an
+unreachable service does not end a test.
+
+- **A stop or kill at any point is made good by the next start.** Up to the end of the
+  recovery as a restore; after it, the source's configuration is replaced again and the
+  checks begin again, with what an earlier write check left removed first. No process of
+  an earlier attempt is left when one starts. What an attempt only repeats is not
+  `progress_at`.
+- **The verdict is final.** It is written to the volume before it is reported. From then
+  on no engine is started, and it is reported with the same times for as long as the
+  desired state has its `id`.
+- **An instance tests once.** Another `id`, or a volume that was not empty, is `failed`
+  with `volume_in_use`, which is not written down: the volume is left as it is. A running
+  test or database is stopped for it.
+- **A desired state without `restore_test` withdraws the test:** the engine stops and the
+  instance reports `stopped`.
+- **A volume that a test used never gets a database,** whatever the desired state says
+  later.
+
 ## What the agent can reach
 
 - **Files:** the volume at `/var/lib/postgresql` (the only place it writes data), the
@@ -458,11 +518,13 @@ parameter is raised.
   over the local socket, and makes a TLS handshake with it over `127.0.0.1` to see which
   certificate it serves. Outgoing: the database service and the metadata service,
   when configured, and WAL-G's connections to the backup location, to the source's during a
-  restore, and, for its credentials, to the metadata service.
+  restore or a restore test, and, for its credentials, to the metadata service.
 - **The node's counters:** `/proc/stat`, `/proc/diskstats` and the data volume's
   `statvfs`, for the measurements.
 - **Processes:** the engine and its tools (`initdb`, `psql`, `pg_isready`, `pg_ctl`,
-  `postgres -C`; `pg_controldata` during a restore), and `wal-g`.
+  `postgres -C`; `pg_controldata` during a restore; `pg_checksums` in a restore test), and
+  `wal-g`. As process 1 of a test's instance it kills every other process of the container
+  before each attempt.
 
 ## Running it
 
@@ -668,7 +730,8 @@ one the engine cannot load), the service's password, a kill at every step of the
 middle of `initdb` and of the start), a stop with an open idle connection (well within
 30 seconds, with no recovery at the next start), parameters (reload, restart, refusal),
 the admin's rights, and that no log line holds the password hash. Archiving, base backups
-and restore run against a test S3 server that refuses deletes (`tests/fixtures/s3.py`).
+restore and restore tests (also a kill at each of their steps) run against a test S3
+server that refuses deletes (`tests/fixtures/s3.py`).
 `ORIGIN_DB_AGENT_PAUSE_AT=<step>` is their hook: the agent waits at that step until it is
 killed, or until a test lets it go on. No image sets it. To try a changed agent without building the image again,
 set `ORIGIN_DB_TEST_AGENT_BIN` to the musl binary and `ORIGIN_DB_TEST_MAJOR` to the

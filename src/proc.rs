@@ -66,6 +66,20 @@ pub fn reap_orphans() {
     }
 }
 
+/// As process 1: kills every other process of the container and takes its
+/// status. For an agent that runs nothing but what it then starts anew.
+pub fn end_all_others() {
+    // SAFETY: getpid cannot fail.
+    if unsafe { libc::getpid() } != 1 {
+        return;
+    }
+    let _none_running = CHILDREN.write().unwrap_or_else(PoisonError::into_inner);
+    // SAFETY: for process 1, -1 is every process but itself.
+    unsafe { libc::kill(-1, libc::SIGKILL) };
+    // SAFETY: waitpid takes a null status pointer. It ends with no child left.
+    while unsafe { libc::waitpid(-1, std::ptr::null_mut(), 0) } > 0 {}
+}
+
 pub struct Output {
     pub status: ExitStatus,
     pub stdout: String,

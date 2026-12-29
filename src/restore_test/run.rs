@@ -8,9 +8,10 @@ use crate::engine::{Call, Engine, Expected};
 use crate::error::Result;
 use crate::log;
 use crate::postgres::{PostgresEngine, RESTORE_MARKER, RestoreDir};
+use crate::proc;
 use crate::restore::{
-    Asked, Context, DesiredRestore, Watch, at_the_end, fetch_unless_kept, internal, is_final,
-    replaying, size_of, understood,
+    Asked, Context, DesiredRestore, Reached, Watch, at_the_end, fetch_unless_kept, internal,
+    is_final, replaying, size_of, understood,
 };
 use crate::time;
 use crate::walg::{Failure, Store};
@@ -30,8 +31,6 @@ const MARK_AHEAD: Duration = Duration::from_secs(60);
 pub fn run(mut context: Context, test: &RestoreTest, engine: &mut PostgresEngine) -> Result<()> {
     let mut retry = RETRY_MIN;
     let mut last_id = None;
-    // How much of the data any attempt has checked: a repeat is no progress.
-    let mut furthest = 0;
     while !context.stops() {
         (context.poll)();
         let Some(want) = test.desired() else {
@@ -60,15 +59,14 @@ pub fn run(mut context: Context, test: &RestoreTest, engine: &mut PostgresEngine
         };
         if last_id.as_ref() != Some(&want.id) {
             retry = RETRY_MIN;
-            furthest = 0;
             last_id = Some(want.id.clone());
-            let mut report = TestReport::new(&want.id);
-            report.started_at = Some(note.started_at.clone());
-            report.recovered_at = note.recovered_at.clone();
-            test.set(report);
+            test.take_up(&note);
         }
         let before = test.report().and_then(|report| report.reason);
-        let attempted = attempt(&mut context, test, engine, &want, note, &mut furthest);
+        // An engine, or what it started to fetch the log, may have outlived
+        // the attempt before.
+        proc::end_all_others();
+        let attempted = attempt(&mut context, test, engine, &want, note);
         if context.stops() {
             break;
         }
@@ -140,6 +138,7 @@ fn write_verdict(test: &RestoreTest, id: &str, reason: Option<Reason>) -> bool {
     if reason.is_none() {
         log::info(&format!("the restore test {id} has passed"));
     }
+    log::step("restore-test-verdict");
     test.set(verdict);
     true
 }
@@ -160,7 +159,6 @@ fn attempt(
     engine: &mut PostgresEngine,
     want: &DesiredRestore,
     mut note: Note,
-    furthest: &mut usize,
 ) -> std::result::Result<(), Failure> {
     let (_, until) = understood(want)?;
     let dir = engine.restore_dir();
@@ -207,10 +205,7 @@ fn attempt(
     let mut data_until = None;
     let verdict = engine.check_restored(&expected, &mut data_until, &mut deadline, &mut || {
         checked += 1;
-        if checked > *furthest {
-            *furthest = checked;
-            test.progressed(&want.id);
-        }
+        test.progressed(&want.id, Reached::Checked(checked));
     });
     if data_until.is_some() {
         test.change(&want.id, |r| r.data_until = data_until);

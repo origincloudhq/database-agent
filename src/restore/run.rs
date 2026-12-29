@@ -50,12 +50,33 @@ impl Fetched {
     }
 }
 
+/// How far an attempt has come. A later step is further than all of an earlier
+/// one.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reached {
+    /// The bytes of the base backup.
+    Fetched(u64),
+    /// The segment of the log fetched last; empty for another file of it, which
+    /// says nothing of how far that is.
+    Replayed(String),
+    /// What of the restored data a test has checked.
+    Checked(usize),
+}
+
+impl Reached {
+    fn in_the_log(file: &str) -> Self {
+        let segment = file.len() == 24 && file.bytes().all(|b| b.is_ascii_hexdigit());
+        Reached::Replayed(if segment { file } else { "" }.to_owned())
+    }
+}
+
 /// What a fetch and a recovery are done for: a restore, or a test of one.
 pub trait Asked {
     /// What the desired state asks for now.
     fn desired(&self) -> Option<DesiredRestore>;
     /// It got on: more of the base backup, or another segment of the log.
-    fn progressed(&self, id: &str);
+    fn progressed(&self, id: &str, reached: Reached);
     /// Why the last attempt failed, while it goes on.
     fn set_reason(&self, id: &str, reason: Reason);
 }
@@ -268,7 +289,9 @@ pub(crate) fn replaying(
             let fetched = segment::fetched(dir);
             if fetched != seen {
                 seen = fetched;
-                asked.progressed(&now.id);
+                if let Some(file) = &seen {
+                    asked.progressed(&now.id, Reached::in_the_log(file));
+                }
             }
             if let Some(reason) = segment::last_reason(dir) {
                 asked.set_reason(&now.id, reason);
@@ -404,12 +427,12 @@ fn fetch(
             let now = size_of(&data);
             if now > size {
                 size = now;
-                asked.progressed(&want.id);
+                asked.progressed(&want.id, Reached::Fetched(size));
             }
         }
         until
     })?;
-    asked.progressed(&want.id);
+    asked.progressed(&want.id, Reached::Fetched(size_of(&data)));
     dir.take_over(settings.major).map_err(|e| match e {
         Error::Invalid(what) => Failure::new(Reason::WrongEngine, what),
         e => internal(e),

@@ -3055,6 +3055,44 @@ impl Source {
         let logs = self.db.c.logs();
         assert!(!logs.contains("step=initdb"), "{logs}");
         assert!(!logs.contains("the engine runs"), "{logs}");
+        assert_holds_nothing_of_the_engines(&logs);
+    }
+
+    /// The `restore_test` of the last report.
+    fn test_report(&self) -> Option<Value> {
+        let report = self.db.stub.reports().pop()?;
+        serde_json::from_str::<Value>(&report)
+            .unwrap()
+            .get("restore_test")
+            .cloned()
+    }
+
+    fn wait_test(&self, what: &str, holds: impl Fn(&Value) -> bool) -> Value {
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        loop {
+            if let Some(test) = self.test_report().filter(&holds) {
+                return test;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no report of {what}: {:?}\n{}",
+                self.db.stub.reports().pop(),
+                self.db.c.logs()
+            );
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
+    /// A file of the volume, as it is below the data root.
+    fn on_volume(&self, file: &str) -> bool {
+        let path = format!("/var/lib/postgresql/{file}");
+        docker(&["exec", &self.db.c.name, "test", "-e", &path]).ok
+    }
+
+    /// Whether a process of the engine, or one of the tests', runs.
+    fn runs_process(&self, name: &str) -> bool {
+        let out = docker(&["exec", &self.db.c.name, "sh", "-c", "cat /proc/[0-9]*/comm"]);
+        out.stdout.lines().any(|line| line == name)
     }
 
     fn resume(&self) {
@@ -3087,6 +3125,36 @@ impl Source {
         );
         assert!(out.ok, "{}", out.stderr);
         out.stdout.trim().to_owned()
+    }
+}
+
+/// Names and values of the data, which are in no report and no log.
+const KNOWN: &[&str] = &["whispered_table", "whispering_role", "hush-4711"];
+
+fn known(c: &Container) {
+    run(
+        c,
+        "postgres",
+        "CREATE ROLE whispering_role;
+         CREATE TABLE whispered_table AS SELECT 'hush-4711' AS v;
+         ALTER TABLE whispered_table OWNER TO whispering_role;",
+    );
+}
+
+/// No line of an engine's log, which starts with a time, its zone and the
+/// process, is in the container's output, and no name or value of the data.
+fn assert_holds_nothing_of_the_engines(logs: &str) {
+    for said in [
+        " LOG:  ",
+        " WARNING:  ",
+        " ERROR:  ",
+        " FATAL:  ",
+        " PANIC:  ",
+    ] {
+        assert!(!logs.contains(said), "{said}: {logs}");
+    }
+    for name in KNOWN {
+        assert!(!logs.contains(name), "{name}: {logs}");
     }
 }
 
@@ -3137,6 +3205,7 @@ fn booby_trap(c: &Container) {
 
 /// What would run something of the data's in a test, or be taken for damage.
 fn awkward(c: &Container) {
+    known(c);
     alter_system(c, &["max_prepared_transactions = 10"]);
     c.stop();
     c.start();
@@ -3358,6 +3427,7 @@ fn a_restore_test_of_a_good_backup_passes_and_runs_nothing_of_it() {
 fn a_restore_test_fails_for_what_is_wrong_with_the_backup() {
     // A table of more than one segment file: one row to a page.
     let mut source = Source::make_with(|c| {
+        known(c);
         run(
             c,
             "postgres",
@@ -3443,6 +3513,20 @@ fn a_restore_test_fails_for_what_is_wrong_with_the_backup() {
         &[("ORIGIN_DB_AGENT_PAUSE_AT", "restore-test-write")],
     );
     source.db.c.wait_step("restore-test-write");
+    // As something an attempt left behind: none is there when the next starts.
+    assert!(
+        docker(&[
+            "exec",
+            "-d",
+            "-u",
+            "postgres",
+            &source.db.c.name,
+            "sleep",
+            "600"
+        ])
+        .ok
+    );
+    assert!(source.runs_process("sleep"));
     let psql = "$bin/psql -h /run/postgresql/restore -d postgres -Atc";
     source.tamper(&format!(
         "oid=$({psql} \"SET statement_timeout = 0; SELECT oid FROM pg_database WHERE datname = 'origin_agent'\" | tail -1)\n\
@@ -3451,5 +3535,190 @@ fn a_restore_test_fails_for_what_is_wrong_with_the_backup() {
     source.resume();
     let verdict = source.verdict();
     assert_eq!(verdict["reason"], "write_failed", "{}", source.db.c.logs());
+    assert!(!source.runs_process("sleep"));
+    assert!(!source.runs_process("postgres"));
     source.check_test_said_and_did_nothing_else(before, written);
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn a_kill_at_any_step_of_a_restore_test_is_made_good_by_the_next_start() {
+    let mut source = Source::make_with(known);
+    let written = source.writes();
+    let between = source.between.clone();
+
+    for step in [
+        "restore-check",
+        "restore-fetch",
+        "restore-fetched",
+        "restore-recover",
+        // The end of recovery, before the source's configuration is replaced.
+        "restore-recovered",
+        "restore-test-check",
+        "restore-test-write",
+        // With the table of the write check left behind.
+        "restore-test-written",
+    ] {
+        let before = source.test(
+            &Wanted::of(DAILY, Some(&between)),
+            &[("ORIGIN_DB_AGENT_PAUSE_AT", step)],
+        );
+        source.db.c.wait_step(step);
+        let started = source.wait_test(step, |t| t["started_at"].is_string())["started_at"].clone();
+        source.db.c.kill();
+        source.db.c.start();
+        // It may come by the step again.
+        source.resume();
+        let verdict = source.verdict();
+        assert_eq!(
+            verdict["state"],
+            "passed",
+            "{step}: {verdict}\n{}",
+            source.db.c.logs()
+        );
+        assert_eq!(verdict["started_at"], started, "{step}: {verdict}");
+        source.check_test_said_and_did_nothing_else(before, written);
+        source.db.c.stop();
+    }
+
+    // Killed once the verdict is written and before it is reported.
+    let before = source.test(
+        &Wanted::of(DAILY, Some(&between)),
+        &[("ORIGIN_DB_AGENT_PAUSE_AT", "restore-test-verdict")],
+    );
+    source.db.c.wait_step("restore-test-verdict");
+    let kept = docker(&[
+        "exec",
+        &source.db.c.name,
+        "cat",
+        "/var/lib/postgresql/restore-test-verdict.json",
+    ]);
+    let kept: Value = serde_json::from_str(&kept.stdout).unwrap();
+    let checks = source
+        .db
+        .c
+        .logs()
+        .matches("step=restore-test-check")
+        .count();
+    source.db.c.kill();
+    source.db.c.start();
+    assert_eq!(source.verdict(), kept);
+    assert_eq!(
+        source
+            .db
+            .c
+            .logs()
+            .matches("step=restore-test-check")
+            .count(),
+        checks
+    );
+    assert!(!source.runs_process("postgres"));
+    source.check_test_said_and_did_nothing_else(before, written);
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn a_restore_test_ends_for_another_id_or_when_withdrawn_and_its_volume_gets_no_database() {
+    const OTHER: &str = "5f0c2a9e-7d31-4b86-a0f4-92c1d8e6b357";
+    let mut source = Source::make();
+    let written = source.writes();
+    let wanted = Wanted::of(DAILY, None);
+    let desired = |id: Option<&str>| {
+        let test = id.map_or_else(String::new, |id| {
+            format!(
+                r#","restore_test":{{"id":"{id}","from":{{"endpoint":"{STORAGE}","region":"r1","bucket":"{BUCKET}"}},"backup":{{"id":"{}","kind":"{}"}},"give_up_at":"{NO_END}"}}"#,
+                DAILY.0, DAILY.1
+            )
+        });
+        format!(
+            r#"{{"engine":"postgresql","engine_version":"{}","parameters":{{}}{test}}}"#,
+            major()
+        )
+    };
+
+    // Held up in its fetch, which the other id ends.
+    source.db.stub.storage("hang");
+    let before = source.test(&wanted, &[]);
+    source.wait_test("a fetch", |t| t["state"] == "fetching");
+    until("the backup is asked for", &source.db.c, || {
+        source.db.c.logs().contains("step=restore-check")
+    });
+    source.db.stub.desire(&desired(Some(OTHER)));
+    let found = source.wait_test("the other id", |t| {
+        t["id"] == OTHER && t["state"] == "failed"
+    });
+    assert_eq!(found["reason"], "volume_in_use", "{found}");
+    assert_eq!(found["started_at"], found["completed_at"], "{found}");
+    assert!(!source.on_volume("restore-test-verdict.json"));
+    until("the fetch has ended", &source.db.c, || {
+        !source.runs_process("wal-g")
+    });
+    source.check_test_said_and_did_nothing_else(before, written);
+
+    // The first test was not ended for good: with its id it goes on, and an
+    // answer without one withdraws it.
+    source.db.stub.desire(&desired(Some(TEST)));
+    source.wait_test("the first id", |t| {
+        t["id"] == TEST && t["state"] == "fetching"
+    });
+    let withdrawn = source.db.stub.reports().len();
+    source.db.stub.desire(&desired(None));
+    source
+        .db
+        .stub
+        .wait_report(withdrawn, &[r#""state":"stopped""#]);
+    until("the fetch has ended", &source.db.c, || {
+        !source.runs_process("wal-g")
+    });
+    assert!(source.test_report().is_none());
+    source.db.stub.storage("");
+
+    // Whatever is desired later, also after a restart, there is no database.
+    source.db.c.stop();
+    let skip = source.db.stub.reports().len();
+    source.db.c.start();
+    source.db.stub.wait_report(skip, &[r#""state":"stopped""#]);
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(!source.has_data());
+    assert!(!source.runs_process("postgres"));
+    assert!(!source.db.c.logs().contains("step=initdb"));
+    assert!(source.on_volume("restore-test.json"));
+    assert!(!source.on_volume("restore-test-verdict.json"));
+    source.db.c.stop();
+
+    // Withdrawn while an engine holds the restored data.
+    let before = source.test(
+        &wanted,
+        &[("ORIGIN_DB_AGENT_PAUSE_AT", "restore-recovered")],
+    );
+    source.db.c.wait_step("restore-recovered");
+    assert!(source.runs_process("postgres"));
+    let withdrawn = source.db.stub.reports().len();
+    source.db.stub.desire(&desired(None));
+    source
+        .db
+        .stub
+        .wait_report(withdrawn, &[r#""state":"stopped""#]);
+    source.resume();
+    until("the engine has stopped", &source.db.c, || {
+        !source.runs_process("postgres")
+    });
+    assert!(source.test_report().is_none());
+    assert!(!source.on_volume("restore-test-verdict.json"));
+    assert_eq!(source.db.stub.signing_requests().len(), before.1);
+    assert_holds_nothing_of_the_engines(&source.db.c.logs());
+    source.db.c.stop();
+
+    // A service that goes away does not end a test.
+    source.test(
+        &wanted,
+        &[("ORIGIN_DB_AGENT_PAUSE_AT", "restore-recovered")],
+    );
+    source.db.c.wait_step("restore-recovered");
+    source.db.stub.stop();
+    source.resume();
+    until("the test has passed", &source.db.c, || {
+        source.db.c.logs().contains("has passed")
+    });
+    assert!(source.on_volume("restore-test-verdict.json"));
 }
