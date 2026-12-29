@@ -8,6 +8,7 @@ use super::timings::Timings;
 use crate::backup::{ArchiveReport, BackupReport, BackupState};
 use crate::engine::RunState;
 use crate::measure::Measurements;
+use crate::restore::{RestoreReport, RestoreState};
 use crate::time;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -37,6 +38,15 @@ pub trait Source: Send {
     /// state is reported at once.
     fn backups(&mut self) -> Option<Vec<BackupReport>> {
         None
+    }
+    /// The restore asked for. Cheap, asked every second: a change of its state
+    /// is reported at once.
+    fn restore(&mut self) -> Option<RestoreReport> {
+        None
+    }
+    /// A restore is asked for that did not make this database.
+    fn restore_not_made(&mut self) -> bool {
+        false
     }
     /// Asked for ahead of a report: measurements are wanted for it. Must not
     /// wait.
@@ -167,13 +177,14 @@ pub fn spawn(
 }
 
 /// The state, the health, the password's version, the certificate's expiry and
-/// the backups' states.
+/// the states of the backups and of the restore.
 type Seen = (
     RunState,
     Health,
     Option<String>,
     Option<String>,
     Vec<(String, BackupState)>,
+    Option<(String, RestoreState)>,
 );
 
 struct Reporter {
@@ -264,8 +275,9 @@ impl Reporter {
     }
 
     /// Whether the engine is not as desired: parameters it refused, a password
-    /// that is not set, or no certificate that is valid.
-    fn degraded(&self) -> bool {
+    /// that is not set, a restore that did not make it, or no certificate that
+    /// is valid.
+    fn degraded(&mut self) -> bool {
         let password_waits =
             self.wanted_admin.is_some() && self.wanted_admin != self.shared.admin_version();
         let certified = self
@@ -273,11 +285,15 @@ impl Reporter {
             .certificate()
             .and_then(|at| time::parse_utc(&at))
             .is_some_and(|at| at > SystemTime::now());
-        self.shared.degraded.load(Ordering::SeqCst) || password_waits || !certified
+        self.shared.degraded.load(Ordering::SeqCst)
+            || password_waits
+            || !certified
+            || self.source.restore_not_made()
     }
 
     fn seen(&mut self, state: RunState) -> Seen {
-        let health = Report::new(self.engine.1, state, self.degraded(), None, Vec::new()).health;
+        let degraded = self.degraded();
+        let health = Report::new(self.engine.1, state, degraded, None, Vec::new()).health;
         (
             state,
             health,
@@ -289,6 +305,7 @@ impl Reporter {
                 .into_iter()
                 .map(|b| (b.id, b.state))
                 .collect(),
+            self.source.restore().map(|r| (r.id, r.state)),
         )
     }
 
@@ -328,10 +345,11 @@ impl Reporter {
         } else {
             Details::default()
         };
+        let degraded = details.failed || self.degraded();
         let mut report = Report::new(
             self.engine.1,
             state,
-            details.failed || self.degraded(),
+            degraded,
             details.version.as_deref(),
             details.pending_restart,
         );
@@ -344,6 +362,7 @@ impl Reporter {
             .filter(|_| state == RunState::Running);
         report.archive = self.source.archive();
         report.backups = self.source.backups();
+        report.restore = self.source.restore();
         // Without the measurements, which differ from report to report.
         if self.refused.as_ref() == Some(&report) {
             return Ok(());

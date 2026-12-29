@@ -4,6 +4,7 @@ use crate::backup::{ArchiveReport, BackupReport, DesiredBackup, Location};
 use crate::config::ParamValue;
 use crate::engine::{Parameters, RunState};
 use crate::measure::Measurements;
+use crate::restore::{DesiredRestore, RestoreReport};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -22,6 +23,8 @@ pub struct DesiredState {
     /// The base backups asked for.
     #[serde(default)]
     pub backups: Vec<DesiredBackup>,
+    /// What a new database's data is restored from.
+    pub restore: Option<DesiredRestore>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -62,6 +65,7 @@ impl std::fmt::Debug for DesiredState {
             .field("admin", &self.admin)
             .field("backup_location", &self.backup_location)
             .field("backups", &self.backups)
+            .field("restore", &self.restore)
             .finish()
     }
 }
@@ -112,6 +116,9 @@ pub struct Report {
     /// The base backups asked for, once the database has a backup location.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backups: Option<Vec<BackupReport>>,
+    /// The restore the desired state asks for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restore: Option<RestoreReport>,
     /// What the agent measured, in the contract's names and integers.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub measurements: Option<Measurements>,
@@ -149,6 +156,7 @@ impl Report {
             certificate_expires_at: None,
             archive: None,
             backups: None,
+            restore: None,
             measurements: None,
         }
     }

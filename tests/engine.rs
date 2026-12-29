@@ -2351,3 +2351,541 @@ fn a_backup_that_cannot_be_taken_is_retried_ended_or_failed_and_holds_nothing_up
     );
     db.assert_says_no_secret();
 }
+
+/// The bucket of the restored database; `BUCKET` is the source's.
+const RESTORED: &str = "restored-backup";
+
+const RESTORE: &str = "0d9b7f52-3c1e-4a86-b7d4-91e2c5a8f630";
+
+/// What a source database holds, and what was taken of it.
+struct Source {
+    db: Reporting,
+    /// A time between the rows 'two' and 'three'.
+    between: String,
+    /// The bucket of the database that is restored next.
+    target: String,
+}
+
+/// The `restore` of a desired state.
+struct Wanted<'a> {
+    id: &'a str,
+    from: &'a str,
+    backup: (&'a str, &'a str),
+    until: Option<&'a str>,
+    give_up_at: String,
+}
+
+impl Wanted<'_> {
+    fn of<'a>(backup: (&'a str, &'a str), until: Option<&'a str>) -> Wanted<'a> {
+        Wanted {
+            id: RESTORE,
+            from: BUCKET,
+            backup,
+            until,
+            give_up_at: NO_END.to_owned(),
+        }
+    }
+}
+
+const DAILY: (&str, &str) = ("daily-1", "scheduled");
+const MINE: (&str, &str) = ("mine-1", "on_demand");
+
+/// The rows of the source, in order, as `ROWS` reads them.
+const ROWS: &str = "SELECT string_agg(v, ',' ORDER BY v COLLATE \"C\") FROM t";
+
+impl Source {
+    /// A database with the rows `one` before its backups and `two` and `three`
+    /// after them, stopped, with all its log archived.
+    fn make() -> Source {
+        let db = Reporting::start();
+        let c = &db.c;
+        db.next();
+        // More than a new database gets on its own, which the recovery needs.
+        assert!(c.agent(&["apply-parameters", "-"], Some("{}")).ok);
+        db.stub.desire(&format!(
+            r#"{{"engine":"postgresql","engine_version":"{}","parameters":{{"max_connections":300,"max_locks_per_transaction":256}},"backup_location":{{"endpoint":"{STORAGE}","region":"r1","bucket":"{BUCKET}"}}}}"#,
+            major()
+        ));
+        until("the parameters wait", c, || {
+            status(c)["pending_restart"]
+                .as_array()
+                .is_some_and(|p| p.len() == 2)
+        });
+        c.stop();
+        c.start();
+        c.wait_runs(2);
+        assert!(
+            c.superuser_sql("CREATE TABLE t (v text); INSERT INTO t VALUES ('one')")
+                .ok
+        );
+        db.stub.desire(&format!(
+            r#"{{"engine":"postgresql","engine_version":"{}","parameters":{{"max_connections":300,"max_locks_per_transaction":256}},"backup_location":{{"endpoint":"{STORAGE}","region":"r1","bucket":"{BUCKET}"}},"backups":{}}}"#,
+            major(),
+            asked(&[(DAILY.0, DAILY.1, NO_END), (MINE.0, MINE.1, NO_END)])
+        ));
+        db.wait_backup(DAILY.0, "complete");
+        db.wait_backup(MINE.0, "complete");
+        assert!(c.superuser_sql("INSERT INTO t VALUES ('two')").ok);
+        std::thread::sleep(Duration::from_secs(2));
+        let between = format_utc(SystemTime::now());
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(
+            c.superuser_sql("INSERT INTO t VALUES ('three'); SELECT pg_switch_wal()")
+                .ok
+        );
+        c.stop();
+        let target = RESTORED.to_owned();
+        Source {
+            db,
+            between,
+            target,
+        }
+    }
+
+    /// The writes the source's bucket has had.
+    fn writes(&self) -> usize {
+        self.db
+            .stub
+            .storage_requests()
+            .iter()
+            .filter(|r| {
+                (r.starts_with("PUT ") || r.starts_with("POST "))
+                    && r.contains(&format!("/{BUCKET}/"))
+            })
+            .count()
+    }
+
+    fn desire(&self, wanted: &Wanted) {
+        let until = wanted
+            .until
+            .map_or_else(String::new, |u| format!(r#","until":"{u}""#));
+        self.db.stub.desire(&format!(
+            r#"{{"engine":"postgresql","engine_version":"{major}","parameters":{{"max_connections":50}},"admin":{{"user":"admin","password_version":"2","password_verifier":"{HASH_B}"}},"backup_location":{{"endpoint":"{STORAGE}","region":"r1","bucket":"{target}"}},"restore":{{"id":"{id}","from":{{"endpoint":"{STORAGE}","region":"r1","bucket":"{from}"}},"backup":{{"id":"{backup}","kind":"{kind}"}},"give_up_at":"{give_up_at}"{until}}}}}"#,
+            major = major(),
+            target = self.target,
+            id = wanted.id,
+            from = wanted.from,
+            backup = wanted.backup.0,
+            kind = wanted.backup.1,
+            give_up_at = wanted.give_up_at,
+        ));
+    }
+
+    /// A new database in the source's place, which is to be restored.
+    fn restore(&mut self, wanted: &Wanted, env: &[(&str, &str)]) {
+        self.desire(wanted);
+        self.db.c = Container::launch(
+            &Options {
+                config: r#"{"service":{"endpoint":"https://stub:8443","metadata_endpoint":"http://stub:8080"}}"#,
+                env,
+            },
+            &self.db.stub.agent_args(),
+            Some(&self_signed()),
+        );
+    }
+
+    /// The `restore` of the last report.
+    fn report(&self) -> Option<Value> {
+        let report = self.db.stub.reports().pop()?;
+        serde_json::from_str::<Value>(&report)
+            .unwrap()
+            .get("restore")
+            .cloned()
+    }
+
+    fn wait_restore(&self, what: &str, holds: impl Fn(&Value) -> bool) -> Value {
+        let deadline = std::time::Instant::now() + Duration::from_secs(240);
+        loop {
+            if let Some(restore) = self.report().filter(&holds) {
+                return restore;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no report of {what}: {:?}\n{:#?}\n{}",
+                self.db.stub.reports().pop(),
+                self.db.stub.storage_requests(),
+                self.db.c.logs()
+            );
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
+    fn wait_complete(&self) {
+        let done = self.wait_restore("a complete restore", |r| r["state"] == "complete");
+        assert_eq!(done["id"], RESTORE);
+        assert!(done.get("reason").is_none(), "{done}");
+        self.db.c.wait_runs(1);
+    }
+
+    fn rows(&self) -> String {
+        let out = self.db.c.superuser_sql(ROWS);
+        assert!(out.ok, "{}", out.stderr);
+        out.stdout.trim().to_owned()
+    }
+
+    fn has_data(&self) -> bool {
+        let data = format!("/var/lib/postgresql/{}/data", major());
+        docker(&["exec", &self.db.c.name, "test", "-e", &data]).ok
+    }
+
+    /// Whether anything listens on the engine's port.
+    fn listens(&self) -> bool {
+        let out = docker(&[
+            "exec",
+            &self.db.c.name,
+            "cat",
+            "/proc/net/tcp",
+            "/proc/net/tcp6",
+        ]);
+        assert!(out.ok, "{}", out.stderr);
+        out.stdout.lines().any(|line| {
+            let mut words = line.split_whitespace().skip(1);
+            words.next().is_some_and(|a| a.ends_with(":1538")) && words.nth(1) == Some("0A")
+        })
+    }
+
+    /// The restored database is a database of its own.
+    fn check_is_its_own(&self) {
+        let c = &self.db.c;
+        until("the password is set", c, || {
+            c.admin_sql(PASSWORD_B, "SELECT 1").ok
+        });
+        assert!(!c.admin_sql(PASSWORD_A, "SELECT 1").ok);
+        assert_eq!(shown(c, "max_connections"), "50");
+        assert_eq!(shown(c, "listen_addresses"), "*");
+        assert_eq!(shown(c, "restore_command"), "");
+        self.db.wait_archive("an archive of its own", all_archived);
+    }
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn a_restore_to_a_point_in_time_gives_the_rows_of_that_time_and_a_database_of_its_own() {
+    let mut source = Source::make();
+    let written = source.writes();
+    let between = source.between.clone();
+    // Stopped in the middle, where the engine is in recovery.
+    source.restore(
+        &Wanted::of(DAILY, Some(&between)),
+        &[("ORIGIN_DB_AGENT_PAUSE_AT", "restore-recovered")],
+    );
+    source.db.c.wait_step("restore-recovered");
+    assert!(!source.listens());
+    assert!(!source.has_data());
+    let recovering = source.wait_restore("recovering", |r| r["state"] == "recovering");
+    assert!(recovering["progress_at"].is_string(), "{recovering}");
+    let last = source.db.stub.reports().pop().unwrap();
+    assert!(
+        last.contains(r#""state":"starting","health":"unavailable""#),
+        "{last}"
+    );
+    assert!(!last.contains("admin_password_version"), "{last}");
+    assert!(
+        docker(&[
+            "exec",
+            &source.db.c.name,
+            "touch",
+            "/tmp/origin-agent-resume"
+        ])
+        .ok
+    );
+    source.wait_complete();
+    assert_eq!(source.rows(), "one,two");
+    source.check_is_its_own();
+    assert_eq!(source.writes(), written, "the source was written to");
+
+    // Complete also after a restart, which does not restore again.
+    let c = &source.db.c;
+    assert!(c.superuser_sql("INSERT INTO t VALUES ('own')").ok);
+    c.stop();
+    let skip = source.db.stub.reports().len();
+    c.start();
+    c.wait_runs(2);
+    source
+        .db
+        .stub
+        .wait_report(skip, &[r#""state":"complete""#, r#""health":"healthy""#]);
+    assert_eq!(source.rows(), "one,own,two");
+
+    // Another restore's id: not this database's, and nothing is touched.
+    let mut other = Wanted::of(MINE, None);
+    other.id = "7a1f3f0e-9b1c-4c43-8f0a-2a3b4c5d6e7f";
+    source.desire(&other);
+    until("no restore is reported", c, || source.report().is_none());
+    let last = source.db.stub.reports().pop().unwrap();
+    assert!(last.contains(r#""health":"degraded""#), "{last}");
+    assert_eq!(source.rows(), "one,own,two");
+
+    // The restored database is backed up and restored in turn, on the timeline
+    // its own restore began.
+    source.db.stub.desire(&format!(
+        r#"{{"engine":"postgresql","engine_version":"{}","parameters":{{}},"backups":{}}}"#,
+        major(),
+        asked(&[("again-1", "on_demand", NO_END)])
+    ));
+    source.db.wait_backup("again-1", "complete");
+    c.stop();
+    let mut again = Wanted::of(("again-1", "on_demand"), None);
+    again.from = RESTORED;
+    again.id = "9f7c2b8a-6d5e-4f3a-9c1b-0a9b8c7d6e5f";
+    source.desire(&again);
+    let desired = format!(
+        r#"{{"engine":"postgresql","engine_version":"{}","parameters":{{}},"restore":{{"id":"{}","from":{{"endpoint":"{STORAGE}","region":"r1","bucket":"{RESTORED}"}},"backup":{{"id":"again-1","kind":"on_demand"}},"give_up_at":"{NO_END}"}}}}"#,
+        major(),
+        again.id
+    );
+    source.db.stub.desire(&desired);
+    source.db.c = Container::launch(
+        &Options {
+            config: r#"{"service":{"endpoint":"https://stub:8443","metadata_endpoint":"http://stub:8080"}}"#,
+            env: &[],
+        },
+        &source.db.stub.agent_args(),
+        Some(&self_signed()),
+    );
+    source.db.c.wait_runs(1);
+    assert_eq!(source.rows(), "one,own,two");
+    source.db.assert_says_no_secret();
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn an_on_demand_backup_is_restored_from_its_own_prefix_alone() {
+    let mut source = Source::make();
+    let emptied = source.db.stub.python(
+        "import os, sys\n\
+         d = '/tmp/s3/' + sys.argv[1] + '/'\n\
+         for n in os.listdir(d):\n\
+         \x20   if n.startswith('log%2F'): os.remove(d + n)",
+        &[BUCKET],
+    );
+    assert!(emptied.ok, "{}", emptied.stderr);
+    source.restore(&Wanted::of(MINE, None), &[]);
+    source.wait_complete();
+    assert_eq!(source.rows(), "one");
+    source.check_is_its_own();
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn a_storage_outage_during_a_recovery_is_not_the_end_of_the_log() {
+    let mut source = Source::make();
+    source.db.stub.storage("fail-get:log/wal_005");
+    // To the end of the backup: an end of the log before it would fail.
+    source.restore(&Wanted::of(DAILY, None), &[]);
+    let waits = |r: &Value| r["state"] == "recovering" && r["reason"] == "storage_unreachable";
+    source.wait_restore("an outage", waits);
+    std::thread::sleep(Duration::from_secs(20));
+    source.wait_restore("still an outage", waits);
+    assert!(!source.has_data());
+    assert!(!source.listens());
+
+    // A stop ends a fetch that waits, and the next start goes on.
+    let took = source.db.c.stop();
+    assert!(took < Duration::from_secs(20), "{took:?}");
+    assert_eq!(source.db.c.exit_code(), 0, "{}", source.db.c.logs());
+    source.db.stub.storage("");
+    source.db.c.start();
+    source.wait_complete();
+    assert_eq!(source.rows(), "one");
+    source.db.assert_says_no_secret();
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn a_gap_in_the_log_is_never_passed_over() {
+    let mut source = Source::make();
+    let between = source.between.clone();
+    // Removes of the source's log what `gone` picks, by the segment's name and
+    // those of the backup's first and last.
+    let remove = |source: &Source, gone: &str| {
+        let removed = source.db.stub.python(
+            "import json, os, sys\n\
+             d = '/tmp/s3/' + sys.argv[1] + '/'\n\
+             r = json.load(open(d + 'scheduled%2Fdaily-1%2Fbackup.json'))\n\
+             first, last = r['log_from'], r['log_to']\n\
+             log = {n: n[len('log%2Fwal_005%2F'):][:24] for n in os.listdir(d)\n\
+             \x20   if n.startswith('log%2Fwal_005%2F') and '.history' not in n}\n\
+             gone = [n for n, s in log.items() if eval(sys.argv[2])]\n\
+             assert gone and len(gone) < len(log), (first, last, sorted(log))\n\
+             for n in gone: os.remove(d + n)",
+            &[BUCKET, gone],
+        );
+        assert!(removed.ok, "{}", removed.stderr);
+    };
+    let fails = |source: &mut Source| {
+        source.restore(&Wanted::of(DAILY, Some(&between)), &[]);
+        let failed = source.wait_restore("a gap", |r| r["state"] == "failed");
+        assert_eq!(
+            failed["reason"],
+            "target_unreachable",
+            "{}",
+            source.db.c.logs()
+        );
+        assert!(!source.has_data());
+        assert!(!source.listens());
+        source.db.c.stop();
+    };
+
+    // Behind the backup's end, with more of the log after it.
+    remove(&source, "int(s, 16) == int(last, 16) + 1");
+    fails(&mut source);
+
+    // At the backup's start, where the log expires first.
+    remove(&source, "s <= first");
+    source.target = "restored-start".to_owned();
+    fails(&mut source);
+
+    // Without `until` it is the backup that lacks its log, which is retried.
+    source.target = "restored-whole".to_owned();
+    source.restore(&Wanted::of(DAILY, None), &[]);
+    source.wait_restore("a missing log", |r| {
+        r["state"] == "recovering" && r["reason"] == "log_missing"
+    });
+    assert!(!source.has_data());
+    assert!(!source.listens());
+    source.db.assert_says_no_secret();
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn a_kill_at_any_step_of_a_restore_is_made_good_by_the_next_start() {
+    let mut source = Source::make();
+    let between = source.between.clone();
+    for step in [
+        "restore-check",
+        "restore-fetch",
+        "restore-fetched",
+        "restore-recover",
+        "restore-recovered",
+        "restore-own",
+        "restore-commit",
+        "restore-committed",
+        "extensions",
+    ] {
+        // A database of its own each time: one that has run is not restored.
+        source.target = format!("restored-{step}");
+        source.restore(
+            &Wanted::of(DAILY, Some(&between)),
+            &[("ORIGIN_DB_AGENT_PAUSE_AT", step)],
+        );
+        let c = &source.db.c;
+        c.wait_step(step);
+        // Seen while the agent is held here: a small fetch is over before the
+        // next report may be sent.
+        if step == "restore-fetch" {
+            source.wait_restore("fetching", |r| r["state"] == "fetching");
+        }
+        c.kill();
+        c.start();
+        assert!(docker(&["exec", &c.name, "touch", "/tmp/origin-agent-resume"]).ok);
+        c.wait_runs(1);
+        assert_eq!(source.rows(), "one,two", "{step}");
+        until("the password is set", c, || {
+            c.admin_sql(PASSWORD_B, "SELECT 1").ok
+        });
+        assert!(!c.admin_sql(PASSWORD_A, "SELECT 1").ok, "{step}");
+        let skip = source.db.stub.reports().len();
+        source
+            .db
+            .stub
+            .wait_report(skip, &[r#""state":"complete""#, r#""health":"healthy""#]);
+        c.stop();
+    }
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn a_restore_that_cannot_be_made_fails_and_nothing_takes_its_place() {
+    let mut source = Source::make();
+    let later = soon(3600);
+    let cases: [(Wanted, &str); 4] = [
+        (Wanted::of(("none-1", "scheduled"), None), "backup_missing"),
+        (Wanted::of(("daily-1", "weekly"), None), "unsupported"),
+        // Before the backup ended, and after the end of the log.
+        (
+            Wanted::of(DAILY, Some("2020-01-01T00:00:00Z")),
+            "target_unreachable",
+        ),
+        (Wanted::of(DAILY, Some(&later)), "target_unreachable"),
+    ];
+    for (wanted, reason) in cases {
+        source.restore(&wanted, &[]);
+        let failed = source.wait_restore(reason, |r| r["state"] == "failed");
+        assert_eq!(failed["reason"], reason, "{}", source.db.c.logs());
+        let last = source.db.stub.reports().pop().unwrap();
+        assert!(last.contains(r#""state":"stopped""#), "{last}");
+        assert!(!source.has_data());
+        assert!(!source.listens());
+        assert!(!source.db.c.logs().contains("step=initdb"));
+        assert!(source.db.c.stop() < Duration::from_secs(10));
+        assert_eq!(source.db.c.exit_code(), 0, "{}", source.db.c.logs());
+    }
+
+    // Storage that hangs ends at `give_up_at`, and holds up no report and no stop.
+    source.db.stub.storage("fail-get:basebackups_005");
+    let mut wanted = Wanted::of(DAILY, None);
+    wanted.give_up_at = soon(30);
+    source.restore(&wanted, &[]);
+    let failed = source.wait_restore("given up", |r| r["state"] == "failed");
+    assert_eq!(failed["reason"], "storage_unreachable", "{failed}");
+    source.db.stub.storage("");
+
+    // Failed for good: not tried again by the next start, although it could be
+    // made now and there is time for it.
+    source.db.c.stop();
+    wanted.give_up_at = NO_END.to_owned();
+    source.desire(&wanted);
+    let skip = source.db.stub.reports().len();
+    source.db.c.start();
+    source.db.stub.wait_report(
+        skip,
+        &[r#""state":"failed""#, r#""reason":"storage_unreachable""#],
+    );
+    std::thread::sleep(Duration::from_secs(5));
+    assert_eq!(source.report().unwrap()["state"], "failed");
+    assert!(!source.has_data());
+
+    // A backup of another engine's version, and one that does not fit.
+    for (field, value, reason) in [
+        ("engine_version", "'17'", "wrong_engine"),
+        ("data_bytes", "10**18", "volume_too_small"),
+    ] {
+        let changed = source.db.stub.python(
+            "import json, sys\n\
+             p = '/tmp/s3/' + sys.argv[1] + '/scheduled%2Fdaily-1%2Fbackup.json'\n\
+             r = json.load(open(p))\n\
+             kept = dict(r)\n\
+             r[sys.argv[2]] = eval(sys.argv[3])\n\
+             json.dump(r, open(p, 'w'))\n\
+             print(json.dumps(kept))",
+            &[BUCKET, field, value],
+        );
+        assert!(changed.ok, "{}", changed.stderr);
+        source.restore(&Wanted::of(DAILY, None), &[]);
+        let failed = source.wait_restore(reason, |r| r["state"] == "failed");
+        assert_eq!(failed["reason"], reason, "{}", source.db.c.logs());
+        assert!(!source.has_data());
+        let restored = source.db.stub.python(
+            "import sys\n\
+             open('/tmp/s3/' + sys.argv[1] + '/scheduled%2Fdaily-1%2Fbackup.json', 'w').write(sys.argv[2])",
+            &[BUCKET, changed.stdout.trim()],
+        );
+        assert!(restored.ok, "{}", restored.stderr);
+    }
+
+    // A database whose own log holds something is missing its data.
+    let made = source.db.stub.python(
+        "import os, sys\n\
+         d = '/tmp/s3/' + sys.argv[1]\n\
+         os.makedirs(d, exist_ok=True)\n\
+         open(d + '/log%2Fwal_005%2F000000010000000000000001.lz4', 'w').close()",
+        &[RESTORED],
+    );
+    assert!(made.ok, "{}", made.stderr);
+    source.restore(&Wanted::of(DAILY, None), &[]);
+    let failed = source.wait_restore("data missing", |r| r["state"] == "failed");
+    assert_eq!(failed["reason"], "data_missing");
+    assert!(!source.has_data());
+    source.db.assert_says_no_secret();
+}

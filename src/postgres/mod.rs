@@ -18,13 +18,14 @@ mod defaults;
 mod logs;
 mod output;
 mod params;
+mod recovery;
 mod statistics;
 mod tls;
 
 use crate::backup;
 use crate::certificate::Certificate;
 use crate::engine::{
-    ApplyOutcome, BaseBackup, Deadline, Engine, Parameters, Role, RunState, Status,
+    ApplyOutcome, BaseBackup, Deadline, Engine, Parameters, RestoreTarget, Role, RunState, Status,
 };
 use crate::error::{Error, Result};
 use crate::files;
@@ -37,6 +38,7 @@ use crate::walg::{Failure, Store};
 pub use client::AGENT_DATABASE;
 use client::{Client, Readiness, quote_ident, quote_literal};
 use output::Output;
+pub use recovery::RestoreDir;
 use statistics::FLUSH_STATISTICS;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -942,6 +944,14 @@ impl Engine for PostgresEngine {
         deadline: &mut Deadline,
     ) -> std::result::Result<BaseBackup, Failure> {
         self.base_backup(store, deadline)
+    }
+
+    fn restore(
+        &mut self,
+        target: &RestoreTarget,
+        deadline: &mut Deadline,
+    ) -> std::result::Result<(), Failure> {
+        self.recover(target, deadline)
     }
 
     fn status(&mut self) -> Result<Status> {

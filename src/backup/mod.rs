@@ -19,6 +19,8 @@ mod push;
 mod reason;
 
 pub use archive::{Archive, ArchiveReport, close_segments};
+pub(crate) use attempt::{Kind, Record};
+pub(crate) use jobs::is_an_id;
 pub use jobs::{BackupReport, BackupState, Backups, DesiredBackup, take_backups};
 pub use location::Location;
 pub use push::{archive_segment, resume, stop_by};

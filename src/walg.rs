@@ -179,6 +179,41 @@ impl<'a> Store<'a> {
         call(cmd, deadline).map(|listing| objects(&listing.stdout))
     }
 
+    /// Fetches the base backup `name` into the empty directory `data`.
+    pub fn backup_fetch(
+        &self,
+        data: &Path,
+        name: &str,
+        deadline: &mut dyn FnMut() -> Instant,
+    ) -> std::result::Result<(), Failure> {
+        let mut cmd = self.command();
+        cmd.env("WALG_DOWNLOAD_CONCURRENCY", "4")
+            .arg("backup-fetch")
+            .arg(data)
+            .arg(name);
+        call(cmd, deadline).map(drop)
+    }
+
+    /// Fetches the file `file` of the log to `to`; `false` when the prefix has
+    /// none, which is the one failure WAL-G ends with 74.
+    pub fn wal_fetch(
+        &self,
+        file: &str,
+        to: &Path,
+        deadline: &mut dyn FnMut() -> Instant,
+    ) -> std::result::Result<bool, Failure> {
+        let mut cmd = self.command();
+        // Nothing fetched ahead: a process of its own would outlive the call.
+        cmd.env("WALG_DOWNLOAD_CONCURRENCY", "1")
+            .arg("wal-fetch")
+            .arg(file)
+            .arg(to);
+        match proc::run_group(cmd, deadline) {
+            Ok(Some(out)) if out.status.code() == Some(NO_SUCH_FILE) => Ok(false),
+            other => answered(other).map(|_| true),
+        }
+    }
+
     /// A full base backup of the data directory `data`, into the prefix.
     /// `engine` is what WAL-G needs to reach the engine. Returns WAL-G's name
     /// for the backup.
@@ -289,11 +324,19 @@ struct Said {
     stderr: String,
 }
 
+/// `wal-fetch`'s exit status for a file the archive does not have.
+const NO_SUCH_FILE: i32 = 74;
+
 const NOT_FOUND: &str = "there is no such object";
 
 /// Runs a call at the location and returns what it printed.
 fn call(cmd: Command, deadline: &mut dyn FnMut() -> Instant) -> std::result::Result<Said, Failure> {
-    match proc::run_group(cmd, deadline) {
+    answered(proc::run_group(cmd, deadline))
+}
+
+/// What a call's end says.
+fn answered(ended: Result<Option<proc::Output>>) -> std::result::Result<Said, Failure> {
+    match ended {
         Ok(Some(out)) if out.status.success() => Ok(Said {
             stdout: out.stdout,
             stderr: out.stderr,

@@ -6,7 +6,8 @@
 # What it does is in the file /tmp/s3-mode, when there is one: `refuse` answers
 # 403, `hang` does not answer. `drop:<text>` takes an upload whose path holds
 # <text> and keeps nothing; `hang-put:<text>` holds such an upload until the mode
-# changes, prints `s3-hung <path>`, and then fails it.
+# changes, prints `s3-hung <path>`, and then fails it. `fail-get:<text>` answers
+# 503 to reading an object whose path holds <text>.
 # Each request is printed as `s3 <method> <path> <status>`.
 import hashlib
 import http.server
@@ -86,6 +87,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         how, _, text = mode().partition(":")
         return how == "drop" and text in urllib.parse.unquote(self.path)
 
+    def failed(self):
+        how, _, text = mode().partition(":")
+        if how != "fail-get" or text not in urllib.parse.unquote(self.path):
+            return False
+        self.error(503, "SlowDown")
+        return True
+
     def target(self):
         url = urllib.parse.urlsplit(self.path)
         bucket, _, key = urllib.parse.unquote(url.path).lstrip("/").partition("/")
@@ -132,7 +140,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.answer(200, body.encode(), [("Content-Type", "application/xml")])
 
     def do_GET(self):
-        if self.refused():
+        if self.refused() or self.failed():
             return
         bucket, key, query = self.target()
         if "versioning" in query:
@@ -148,7 +156,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.answer(200, body, [("Last-Modified", formatdate(usegmt=True))])
 
     def do_HEAD(self):
-        if self.refused():
+        if self.refused() or self.failed():
             return
         bucket, key, _ = self.target()
         try:

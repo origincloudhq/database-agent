@@ -15,6 +15,7 @@ pub mod measure;
 pub mod postgres;
 pub mod privs;
 pub mod proc;
+pub mod restore;
 pub mod scram;
 pub mod service;
 pub mod settings;
