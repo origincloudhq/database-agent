@@ -6,7 +6,7 @@ use super::segment::{self, Source};
 use super::{DesiredRestore, Restore, RestoreState, SourceBackup};
 use crate::backup::{Kind, Reason, Record, is_an_id};
 use crate::config::Config;
-use crate::engine::{Call, Engine, RestoreTarget};
+use crate::engine::{Call, Deadline, Engine, RestoreTarget};
 use crate::error::{Error, Result};
 use crate::files;
 use crate::log;
@@ -20,7 +20,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const RETRY_MIN: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(60);
@@ -50,10 +50,20 @@ impl Fetched {
     }
 }
 
+/// What a fetch and a recovery are done for: a restore, or a test of one.
+pub trait Asked {
+    /// What the desired state asks for now.
+    fn desired(&self) -> Option<DesiredRestore>;
+    /// It got on: more of the base backup, or another segment of the log.
+    fn progressed(&self, id: &str);
+    /// Why the last attempt failed, while it goes on.
+    fn set_reason(&self, id: &str, reason: Reason);
+}
+
 pub struct Context<'a> {
     pub settings: &'a Settings,
     pub config: &'a Config,
-    pub restore: &'a Restore,
+    pub asked: &'a dyn Asked,
     pub stopping: &'a AtomicBool,
     /// Takes in the desired state, and does what else the agent does while it
     /// waits.
@@ -61,11 +71,11 @@ pub struct Context<'a> {
 }
 
 impl Context<'_> {
-    fn stops(&self) -> bool {
+    pub(crate) fn stops(&self) -> bool {
         self.stopping.load(Ordering::SeqCst)
     }
 
-    fn wait(&mut self, limit: Duration) {
+    pub(crate) fn wait(&mut self, limit: Duration) {
         let until = Instant::now() + limit;
         while Instant::now() < until && !self.stops() {
             (self.poll)();
@@ -78,7 +88,7 @@ impl Context<'_> {
 /// long that takes. `false` when the agent is asked to stop, which is also how
 /// the wait after a failure ends: no engine is started, and no empty database
 /// is made in the restore's place.
-pub fn run(mut context: Context, engine: &mut PostgresEngine) -> Result<bool> {
+pub fn run(mut context: Context, restore: &Restore, engine: &mut PostgresEngine) -> Result<bool> {
     // A cluster of another version is the database's data.
     engine.refuse_other_majors()?;
     let mut retry = RETRY_MIN;
@@ -88,7 +98,6 @@ pub fn run(mut context: Context, engine: &mut PostgresEngine) -> Result<bool> {
             return Ok(false);
         }
         (context.poll)();
-        let restore = context.restore;
         let Some(want) = restore.desired().filter(|w| !restore.has_failed(&w.id)) else {
             context.wait(Duration::from_secs(1));
             continue;
@@ -98,7 +107,7 @@ pub fn run(mut context: Context, engine: &mut PostgresEngine) -> Result<bool> {
             last_id = Some(want.id.clone());
         }
         let before = restore.reason(&want.id);
-        let attempted = attempt(&mut context, engine, &want);
+        let attempted = attempt(&mut context, restore, engine, &want);
         if context.stops() {
             return Ok(false);
         }
@@ -112,13 +121,7 @@ pub fn run(mut context: Context, engine: &mut PostgresEngine) -> Result<bool> {
             continue;
         };
         if now.is_over() {
-            // A call ended at `give_up_at` says nothing of the storage.
-            if failure.reason == Reason::StorageUnreachable {
-                failure.reason = restore
-                    .reason(&want.id)
-                    .or(before)
-                    .unwrap_or(Reason::TimedOut);
-            }
+            failure.reason = at_the_end(failure.reason, restore.reason(&want.id).or(before));
         }
         log::info(&format!("the restore {} failed: {failure}", want.id));
         if is_final(failure.reason) || now.is_over() {
@@ -131,8 +134,18 @@ pub fn run(mut context: Context, engine: &mut PostgresEngine) -> Result<bool> {
     }
 }
 
+/// The reason of an attempt that ends at `give_up_at`, when `before` it
+/// another was said: a call ended at that time says nothing of what failed.
+pub(crate) fn at_the_end(reason: Reason, before: Option<Reason>) -> Reason {
+    if matches!(reason, Reason::StorageUnreachable | Reason::TimedOut) {
+        before.unwrap_or(Reason::TimedOut)
+    } else {
+        reason
+    }
+}
+
 /// No repeat can help.
-fn is_final(reason: Reason) -> bool {
+pub(crate) fn is_final(reason: Reason) -> bool {
     matches!(
         reason,
         Reason::DataMissing
@@ -144,7 +157,7 @@ fn is_final(reason: Reason) -> bool {
     )
 }
 
-fn internal(e: impl std::fmt::Display) -> Failure {
+pub(crate) fn internal(e: impl std::fmt::Display) -> Failure {
     Failure::new(Reason::Internal, e.to_string())
 }
 
@@ -155,9 +168,38 @@ fn unsupported(what: &str) -> Failure {
 /// One try, from wherever an earlier one got to, to the data directory.
 fn attempt(
     context: &mut Context,
+    restore: &Restore,
     engine: &mut PostgresEngine,
     want: &DesiredRestore,
 ) -> std::result::Result<(), Failure> {
+    let dir = engine.restore_dir();
+    fetch_unless_kept(context, &dir, want, || {
+        restore.enter(&want.id, RestoreState::Fetching);
+    })?;
+    let admin = restore.admin();
+    replaying(
+        context,
+        &dir,
+        want,
+        || restore.enter(&want.id, RestoreState::Recovering),
+        |deadline| {
+            engine.restore(
+                &RestoreTarget {
+                    id: want.id.clone(),
+                    until: want.until.clone(),
+                    admin,
+                },
+                deadline,
+            )
+        },
+    )
+}
+
+/// The kind and the point in time of what is asked for, when the agent knows
+/// them.
+pub(crate) fn understood(
+    want: &DesiredRestore,
+) -> std::result::Result<(Kind, Option<SystemTime>), Failure> {
     let kind = Kind::of(&want.backup.kind).ok_or_else(|| unsupported("the kind is unknown"))?;
     if !is_an_id(&want.backup.id) {
         return Err(unsupported("the backup's id is none"));
@@ -169,14 +211,37 @@ fn attempt(
     if !want.from.is_usable() {
         return Err(internal("the source's location cannot be used"));
     }
-    let dir = engine.restore_dir();
-    let kept = read_fetched(&dir).is_some_and(|fetched| fetched == Fetched::of(want))
+    Ok((kind, until))
+}
+
+/// Steps 2 and 3 of a restore: the check and the fetch, unless what is there is
+/// a complete fetch of this. `entered` says that it begins.
+pub(crate) fn fetch_unless_kept(
+    context: &mut Context,
+    dir: &RestoreDir,
+    want: &DesiredRestore,
+    entered: impl FnOnce(),
+) -> std::result::Result<(), Failure> {
+    let (kind, until) = understood(want)?;
+    let kept = read_fetched(dir).is_some_and(|fetched| fetched == Fetched::of(want))
         && dir.data().join("PG_VERSION").exists();
     if !kept {
-        context.restore.enter(&want.id, RestoreState::Fetching);
-        fetch(context, &dir, want, kind, until)?;
+        entered();
+        fetch(context, dir, want, kind, until)?;
     }
+    Ok(())
+}
 
+/// Step 4 of a restore: `replay` in an engine whose log comes from the source,
+/// within the time there is. `entered` says that it begins.
+pub(crate) fn replaying(
+    context: &mut Context,
+    dir: &RestoreDir,
+    want: &DesiredRestore,
+    entered: impl FnOnce(),
+    replay: impl FnOnce(&mut Deadline) -> std::result::Result<(), Failure>,
+) -> std::result::Result<(), Failure> {
+    let (kind, until) = understood(want)?;
     // An on-demand backup is restored to its end from its own prefix alone.
     let prefix = match (kind, until) {
         (Kind::OnDemand, None) => kind.prefix(&want.backup.id),
@@ -186,49 +251,42 @@ fn attempt(
         location: want.from.clone(),
         prefix,
     };
-    source.store(&dir).map_err(internal)?;
-    context.restore.enter(&want.id, RestoreState::Recovering);
+    source.store(dir).map_err(internal)?;
+    entered();
 
     let mut watch = Watch::new(context, want);
-    let mut seen = segment::fetched(&dir);
-    let restore = context.restore;
+    let mut seen = segment::fetched(dir);
+    let asked = context.asked;
     let mut deadline = |_: Call| {
         watch.until(context, |now| {
             if now.from != source.location {
                 source.location = now.from.clone();
-                if let Err(e) = source.store(&dir) {
+                if let Err(e) = source.store(dir) {
                     log::info(&format!("the source's location cannot be kept: {e}"));
                 }
             }
-            let fetched = segment::fetched(&dir);
+            let fetched = segment::fetched(dir);
             if fetched != seen {
                 seen = fetched;
-                restore.progressed(&now.id);
+                asked.progressed(&now.id);
             }
-            if let Some(reason) = segment::last_reason(&dir) {
-                restore.set_reason(&now.id, reason);
+            if let Some(reason) = segment::last_reason(dir) {
+                asked.set_reason(&now.id, reason);
             }
         })
     };
-    engine.restore(
-        &RestoreTarget {
-            id: want.id.clone(),
-            until: want.until.clone(),
-            admin: restore.admin(),
-        },
-        &mut deadline,
-    )
+    replay(&mut deadline)
 }
 
 /// Until when the attempt may go on, asked while it runs.
-struct Watch {
+pub(crate) struct Watch {
     want: DesiredRestore,
     looked: Instant,
     until: Instant,
 }
 
 impl Watch {
-    fn new(context: &Context, want: &DesiredRestore) -> Self {
+    pub(crate) fn new(context: &Context, want: &DesiredRestore) -> Self {
         let now = Instant::now();
         let mut watch = Watch {
             want: want.clone(),
@@ -245,20 +303,24 @@ impl Watch {
             return instant;
         }
         let left = time::parse_utc(&now.give_up_at)
-            .and_then(|at| at.duration_since(std::time::SystemTime::now()).ok())
+            .and_then(|at| at.duration_since(SystemTime::now()).ok())
             .unwrap_or_default();
         instant + left.min(FAR)
     }
 
     /// `look` is called with the desired restore now and then.
-    fn until(&mut self, context: &mut Context, mut look: impl FnMut(&DesiredRestore)) -> Instant {
+    pub(crate) fn until(
+        &mut self,
+        context: &mut Context,
+        mut look: impl FnMut(&DesiredRestore),
+    ) -> Instant {
         if context.stops() {
             return Instant::now();
         }
         if self.looked.elapsed() >= LOOK {
             self.looked = Instant::now();
             (context.poll)();
-            match context.restore.desired() {
+            match context.asked.desired() {
                 Some(now) => {
                     self.until = self.end(context, &now);
                     if now.is_same(&self.want) {
@@ -282,7 +344,7 @@ fn fetch(
     dir: &RestoreDir,
     want: &DesiredRestore,
     kind: Kind,
-    until: Option<std::time::SystemTime>,
+    until: Option<SystemTime>,
 ) -> std::result::Result<(), Failure> {
     let settings = context.settings;
     log::step("restore-check");
@@ -334,7 +396,7 @@ fn fetch(
     dir.create().map_err(internal)?;
     let mut measured = Instant::now();
     let mut size = 0;
-    let restore = context.restore;
+    let asked = context.asked;
     store.backup_fetch(&data, &record.name, &mut || {
         let until = watch.until(context, |_| {});
         if measured.elapsed() >= MEASURE {
@@ -342,17 +404,19 @@ fn fetch(
             let now = size_of(&data);
             if now > size {
                 size = now;
-                restore.progressed(&want.id);
+                asked.progressed(&want.id);
             }
         }
         until
     })?;
-    restore.progressed(&want.id);
+    asked.progressed(&want.id);
     dir.take_over(settings.major).map_err(|e| match e {
         Error::Invalid(what) => Failure::new(Reason::WrongEngine, what),
         e => internal(e),
     })?;
     files::sync_filesystem(&data).map_err(internal)?;
+    let text = serde_json::to_string(&record).expect("plain data");
+    files::write_atomic(&dir.record(), &text).map_err(internal)?;
     let text = serde_json::to_string(&Fetched::of(want)).expect("plain data");
     files::write_atomic(&dir.state(), &text).map_err(internal)?;
     log::step("restore-fetched");
@@ -360,7 +424,7 @@ fn fetch(
 }
 
 /// What the files under `dir` hold; what cannot be seen counts as nothing.
-fn size_of(dir: &Path) -> u64 {
+pub(crate) fn size_of(dir: &Path) -> u64 {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) => {

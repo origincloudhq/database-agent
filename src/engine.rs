@@ -13,7 +13,7 @@ use crate::scram::ScramVerifier;
 use crate::walg::{Failure, Store};
 use serde::Serialize;
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// The customer's parameters, in the engine's own names.
 pub type Parameters = BTreeMap<String, String>;
@@ -115,6 +115,19 @@ pub struct RestoreTarget {
     pub admin: Option<String>,
 }
 
+/// What a restore test expects of the restored data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Expected {
+    /// What the engine tells the source's cluster from every other by, where
+    /// the backup says it.
+    pub cluster: Option<String>,
+    /// The newest mark is no older than this, where the backup says one, and
+    /// then there is one.
+    pub mark_from: Option<SystemTime>,
+    /// And no newer than this.
+    pub mark_to: SystemTime,
+}
+
 pub trait Engine {
     /// Makes the data directory ready, or leaves an existing one unchanged.
     /// Safe to repeat, and to run after a kill at any point of an earlier run.
@@ -161,6 +174,25 @@ pub trait Engine {
         &mut self,
         target: &RestoreTarget,
         deadline: &mut Deadline,
+    ) -> std::result::Result<(), Failure>;
+    /// Recovers the fetched base backup to `until`, or to its end, for a
+    /// restore test: the data stays where it is, and nothing that came with it
+    /// runs. Safe to repeat until it has.
+    fn recover_for_test(
+        &mut self,
+        until: Option<&str>,
+        deadline: &mut Deadline,
+    ) -> std::result::Result<(), Failure>;
+    /// Checks that the recovered data holds what is `expected`, and that the
+    /// engine takes a write on it. `data_until` becomes the newest mark in the
+    /// data, when there is one, and `checked` is called after each part. No
+    /// engine runs when it returns.
+    fn check_restored(
+        &mut self,
+        expected: &Expected,
+        data_until: &mut Option<String>,
+        deadline: &mut Deadline,
+        checked: &mut dyn FnMut(),
     ) -> std::result::Result<(), Failure>;
     fn upgrade_major(&mut self) -> Result<()> {
         Err(Error::NotImplemented("upgrade_major"))

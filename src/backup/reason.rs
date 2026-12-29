@@ -19,6 +19,16 @@ pub enum Reason {
     EngineUnavailable,
     Unsupported,
     TimedOut,
+    /// Of a restore test: the volume is not empty, or another test's.
+    VolumeInUse,
+    /// Of a restore test: a file the backup or the restored data names is not there.
+    FilesMissing,
+    /// Of a restore test: the data is another cluster's, or of another time.
+    WrongData,
+    /// Of a restore test: a checksum is wrong, or a table cannot be read.
+    DataDamaged,
+    /// Of a restore test: the engine runs and does not take a write.
+    WriteFailed,
     Internal,
 }
 

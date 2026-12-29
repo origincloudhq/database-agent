@@ -9,6 +9,7 @@ use crate::backup::{ArchiveReport, BackupReport, BackupState};
 use crate::engine::RunState;
 use crate::measure::Measurements;
 use crate::restore::{RestoreReport, RestoreState};
+use crate::restore_test::{TestReport, TestState};
 use crate::time;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -48,6 +49,15 @@ pub trait Source: Send {
     fn restore_not_made(&mut self) -> bool {
         false
     }
+    /// The restore test asked for. Cheap, asked every second: a change of its
+    /// state is reported at once. With one, a report says nothing else but how
+    /// the engine is.
+    fn restore_test(&mut self) -> Option<TestReport> {
+        None
+    }
+    /// Takes in a desired state for this engine, as soon as it is read: the
+    /// report that follows already knows what it asks for.
+    fn read(&mut self, _desired: &DesiredState) {}
     /// Asked for ahead of a report: measurements are wanted for it. Must not
     /// wait.
     fn request_measurements(&mut self) {}
@@ -177,7 +187,7 @@ pub fn spawn(
 }
 
 /// The state, the health, the password's version, the certificate's expiry and
-/// the states of the backups and of the restore.
+/// the states of the backups, of the restore and of the restore test.
 type Seen = (
     RunState,
     Health,
@@ -185,6 +195,7 @@ type Seen = (
     Option<String>,
     Vec<(String, BackupState)>,
     Option<(String, RestoreState)>,
+    Option<(String, TestState)>,
 );
 
 struct Reporter {
@@ -306,6 +317,7 @@ impl Reporter {
                 .map(|b| (b.id, b.state))
                 .collect(),
             self.source.restore().map(|r| (r.id, r.state)),
+            self.source.restore_test().map(|t| (t.id, t.state)),
         )
     }
 
@@ -325,6 +337,9 @@ impl Reporter {
                     self.other_engine = other;
                     self.wanted_admin = desired.admin.as_ref().map(|a| a.password_version.clone());
                     forget_verifier(&mut desired, set.as_deref());
+                    if !other {
+                        self.source.read(&desired);
+                    }
                     let mut slot = self.shared.desired();
                     *slot = (slot.0 + 1, Some(Arc::new(desired)));
                 }
@@ -340,6 +355,9 @@ impl Reporter {
 
     /// With `measure`, the report takes what has been measured.
     fn send(&mut self, state: RunState, measure: bool) -> Result<(), Failure> {
+        if let Some(test) = self.source.restore_test() {
+            return self.send_test(state, test);
+        }
         let details = if state == RunState::Running {
             self.source.details()
         } else {
@@ -379,7 +397,28 @@ impl Reporter {
                 report.measurements = None;
             }
         }
-        match self.client.report(&report) {
+        self.post(&report, unmeasured)
+    }
+
+    /// The report of a restore test, in which the engine is never running.
+    fn send_test(&mut self, state: RunState, test: TestReport) -> Result<(), Failure> {
+        // A database that was running until the test was asked for.
+        let state = match state {
+            RunState::Running => RunState::Starting,
+            state => state,
+        };
+        self.attempted = Some(self.seen(state));
+        let mut report = Report::new(self.engine.1, state, false, None, Vec::new());
+        report.restore_test = Some(test);
+        if self.refused.as_ref() == Some(&report) {
+            return Ok(());
+        }
+        self.post(&report, report.clone())
+    }
+
+    /// Sends `report`, which without its measurements is `unmeasured`.
+    fn post(&mut self, report: &Report, unmeasured: Report) -> Result<(), Failure> {
+        match self.client.report(report) {
             Ok(()) => self.refused = None,
             Err(Failure::Refused(why)) => {
                 (self.log)(&format!("the database service refused the report: {why}"));

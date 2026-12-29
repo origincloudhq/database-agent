@@ -13,6 +13,7 @@
 //! kill at any point is made good by the next start.
 
 mod backup_push;
+mod check;
 mod client;
 mod defaults;
 mod logs;
@@ -26,7 +27,8 @@ mod tls;
 use crate::backup;
 use crate::certificate::Certificate;
 use crate::engine::{
-    ApplyOutcome, BaseBackup, Deadline, Engine, Parameters, RestoreTarget, Role, RunState, Status,
+    ApplyOutcome, BaseBackup, Deadline, Engine, Expected, Parameters, RestoreTarget, Role,
+    RunState, Status,
 };
 use crate::error::{Error, Result};
 use crate::files;
@@ -39,7 +41,7 @@ use crate::walg::{Failure, Store};
 pub use client::AGENT_DATABASE;
 use client::{Client, Readiness, quote_ident, quote_literal};
 use output::Output;
-pub use recovery::RestoreDir;
+pub use recovery::{MARKER as RESTORE_MARKER, RestoreDir};
 use statistics::FLUSH_STATISTICS;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -317,6 +319,7 @@ impl PostgresEngine {
             socket_dir: self.settings.run_dir.clone(),
             home: self.settings.data_root.clone(),
             data_dir: self.data_dir(),
+            options: "",
         }
     }
 
@@ -954,6 +957,24 @@ impl Engine for PostgresEngine {
         deadline: &mut Deadline,
     ) -> std::result::Result<(), Failure> {
         self.recover(target, deadline)
+    }
+
+    fn recover_for_test(
+        &mut self,
+        until: Option<&str>,
+        deadline: &mut Deadline,
+    ) -> std::result::Result<(), Failure> {
+        self.recover_to_check(until, deadline)
+    }
+
+    fn check_restored(
+        &mut self,
+        expected: &Expected,
+        data_until: &mut Option<String>,
+        deadline: &mut Deadline,
+        checked: &mut dyn FnMut(),
+    ) -> std::result::Result<(), Failure> {
+        self.check(expected, data_until, deadline, checked)
     }
 
     fn status(&mut self) -> Result<Status> {
