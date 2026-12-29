@@ -54,6 +54,14 @@ impl Client {
         cmd
     }
 
+    /// As `command`, working in the data directory: the engine's processes
+    /// are found there.
+    pub fn engine_command(&self) -> Command {
+        let mut cmd = self.command("postgres");
+        cmd.current_dir(&self.data_dir);
+        cmd
+    }
+
     /// The file that says that the cluster has the agent's database.
     pub fn agent_database_marker(&self) -> PathBuf {
         self.data_dir.join("origin-agent-database")

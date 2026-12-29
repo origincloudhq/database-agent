@@ -356,7 +356,7 @@ impl PostgresEngine {
     }
 
     pub(super) fn start_restored(&self, output: EngineOutput) -> Result<(Child, Output)> {
-        let mut cmd = self.client().command("postgres");
+        let mut cmd = self.recovery_client().engine_command();
         cmd.arg("-D")
             .arg(self.restore_dir().data())
             .stdin(Stdio::null())
@@ -366,6 +366,10 @@ impl PostgresEngine {
         }
         // The restore command is the agent's, and reads the same settings.
         cmd.envs(self.settings.environment());
+        let data = self.restore_dir().data();
+        let lock = lockfile::DataLock::acquire(&data)?;
+        lock.clear_stale(&data, &self.recovery_socket_dir())?;
+        lock.inherit_into(&mut cmd);
         backup::resume(&self.settings.run_dir)?;
         let mut child = cmd.spawn().map_err(Error::io("start postgres"))?;
         let log = child

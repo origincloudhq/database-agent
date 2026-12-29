@@ -673,14 +673,18 @@ impl PostgresEngine {
 
     /// Starts the postmaster and returns when it accepts connections.
     fn start_postgres(&mut self) -> Result<()> {
-        let mut cmd = self.client().command("postgres");
+        // In the data directory, where the scan for a running engine looks.
+        let mut cmd = self.client().engine_command();
         cmd.arg("-D")
             .arg(self.data_dir())
             .stdin(Stdio::null())
             .stderr(Stdio::piped());
         // The archive command is the agent's, and reads the same settings.
         cmd.envs(self.settings.environment());
-        lockfile::clear_stale(&self.data_dir(), &self.settings.run_dir)?;
+        // The engine's processes hold it as long as they run.
+        let lock = lockfile::DataLock::acquire(&self.data_dir())?;
+        lock.clear_stale(&self.data_dir(), &self.settings.run_dir)?;
+        lock.inherit_into(&mut cmd);
         backup::resume(&self.settings.run_dir)?;
         let mut child = cmd.spawn().map_err(Error::io("start postgres"))?;
         let failed = &self.failed_logins;
