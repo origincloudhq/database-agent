@@ -512,6 +512,8 @@ fn an_answer_that_cannot_be_read_keeps_the_last_desired_state() {
     wait("the bad answers", || {
         services.stub.requests("GET /v1/agent").len() >= 6
     });
+    // The stub records a request before the agent has logged its answer.
+    wait("the last answer in the log", || agent.log().contains("302"));
     wait("a report after the last", || {
         services.stub.reports().len() >= 6
     });
