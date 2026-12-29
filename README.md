@@ -652,7 +652,8 @@ superuser:
   statement is refused;
 - `CREATE EXTENSION`, `ALTER EXTENSION ... UPDATE` and `... SET SCHEMA` are refused
   while `extensions`, or the schema of a required extension, holds an object that is not
-  a superuser's, however it got there;
+  a superuser's, however it got there, and while a required extension has a member that
+  is not a superuser's;
 - an extension with a member that is not a superuser's is neither updated nor moved, and
   the admin cannot drop it;
 - `CREATE EXTENSION` and `ALTER EXTENSION ... UPDATE` are refused while the session has
@@ -674,13 +675,22 @@ them commit, or roll back. What was checked then stays locked until the statemen
 transaction ends:
 
 - for `ALTER EXTENSION ... UPDATE`, `... SET SCHEMA` and `DROP EXTENSION`, the
-  extension: `ALTER EXTENSION ... ADD` and `... DROP` wait;
+  extension, and for `CREATE EXTENSION`, `... UPDATE` and `... SET SCHEMA`, the
+  installed extensions it requires: `ALTER EXTENSION ... ADD` and `... DROP` on them
+  wait;
 - for `CREATE EXTENSION`, `ALTER EXTENSION ... UPDATE` and `... SET SCHEMA`, the
   system catalogs of schemas and of the objects in them: other sessions can read and
   write data, and wait to create, alter or drop an object in this database, temporary
   tables included. Autovacuum of those catalogs waits too.
 
-So don't leave a transaction with such a statement open.
+**Run these statements in short transactions**, each on its own where you can: an
+elevated extension statement holds its locks on the catalogs until its transaction ends,
+and while it does, others cannot create tables, temporary ones among them, or indexes,
+or change privileges, and `VACUUM` and `ANALYZE` wait. The statement itself waits at
+most 3 seconds for each lock it needs for its checks (less with a smaller
+`lock_timeout`), so that it does not queue behind a long transaction and hold others up;
+then it fails with `could not lock what the extension statement is checked against`, and
+can be run again.
 
 **Restoring a dump.** The admin leaves the schema `extensions` and the agent's own
 `pg_stat_statements`, which new databases have from `template1`, out of it:

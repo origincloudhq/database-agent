@@ -18,8 +18,10 @@
  *    trusted extension's script as the superuser.
  *
  * Before an elevated statement is checked, what the checks look at is locked
- * until its transaction ends (lock_extension, lock_object_catalogs), and it
- * creates no extension but the one it names. Those locks keep later changes
+ * until its transaction ends (lock_extension, lock_object_catalogs), the
+ * extensions its script relies on included, waiting only so long for each lock
+ * (lock_for_script); and it creates no extension but the one it names. Those
+ * locks keep later changes
  * out, not earlier ones of transactions still open: the checks read the
  * catalogs with a dirty snapshot (dirty_rows), which shows those too.
  */
@@ -52,6 +54,7 @@
 #include <executor/spi.h>
 #include <nodes/makefuncs.h>
 #include <storage/lmgr.h>
+#include <storage/proc.h>
 #include <utils/acl.h>
 #include <utils/builtins.h>
 #include <utils/fmgroids.h>
@@ -64,6 +67,15 @@
 
 /* The schema the extensions are installed in. */
 #define ORIGIN_SCHEMA "extensions"
+
+/*
+ * The longest an elevated statement waits for each lock it takes before its
+ * checks, in milliseconds. While it waits for a catalog, those that want to
+ * write to that catalog wait behind it. Longer than the default
+ * deadlock_timeout, after which an autovacuum in the way is canceled.
+ */
+#define ORIGIN_LOCK_TIMEOUT "3000"
+#define ORIGIN_LOCK_TIMEOUT_MS 3000
 
 /*
  * Runs a query of this file, with nothing of the caller's on the search_path.
@@ -223,6 +235,19 @@ static void ensure_schema(void) {
                run("GRANT USAGE ON SCHEMA " ORIGIN_SCHEMA " TO PUBLIC", NULL,
                    false));
   CommandCounterIncrement();
+}
+
+/* The schema the extensions are installed in, which must be there. */
+static Oid extensions_schema(void) {
+  Oid schema = get_namespace_oid(ORIGIN_SCHEMA, true);
+
+  if (!OidIsValid(schema))
+    ereport(ERROR,
+            (errcode(ERRCODE_UNDEFINED_SCHEMA),
+             errmsg("schema \"" ORIGIN_SCHEMA "\" does not exist"),
+             errhint("The admin makes it, with the first extension it creates "
+                     "in, or moves to, a database it owns.")));
+  return schema;
 }
 
 /* Whether a version of a pg_namespace row is the superuser's alone. */
@@ -421,16 +446,126 @@ static void require_safe_extension_schema(const char *name) {
   }
 }
 
-/* The schemas of the installed extensions any version of `name` requires. */
+/* The extensions any version of `name` requires, installed or not. */
+static List *required_extensions(const char *name) {
+  return query("SELECT DISTINCT unnest(v.requires) "
+               "FROM pg_available_extension_versions v WHERE v.name = $1",
+               name);
+}
+
+/*
+ * The installed extensions `name` requires are what its script relies on: their
+ * members are a superuser's, as are their schemas and what those hold.
+ */
 static void require_safe_dependencies(const char *name) {
-  List *required = query(
-      "SELECT DISTINCT unnest(v.requires) "
-      "FROM pg_available_extension_versions v WHERE v.name = $1",
-      name);
   ListCell *lc;
 
-  foreach (lc, required)
-    require_safe_extension_schema((char *)lfirst(lc));
+  foreach (lc, required_extensions(name)) {
+    const char *required = lfirst(lc);
+
+    require_superusers_members(required);
+    require_safe_extension_schema(required);
+  }
+}
+
+/*
+ * Sets lock_timeout for the locks an elevated statement takes before its checks,
+ * unless the session waits even less. Returns what end_bounded_wait undoes.
+ */
+static int begin_bounded_wait(void) {
+  int nestlevel = NewGUCNestLevel();
+
+  if (LockTimeout == 0 || LockTimeout > ORIGIN_LOCK_TIMEOUT_MS)
+    (void)set_config_option("lock_timeout", ORIGIN_LOCK_TIMEOUT, PGC_USERSET,
+                            PGC_S_SESSION, GUC_ACTION_SAVE, true, 0, false);
+  return nestlevel;
+}
+
+static void end_bounded_wait(int nestlevel) {
+  AtEOXact_GUC(true, nestlevel);
+}
+
+/* In a PG_CATCH: says what a lock that was not granted in time was for. */
+static void rethrow_lock_wait(MemoryContext context) {
+  MemoryContextSwitchTo(context);
+  if (geterrcode() != ERRCODE_LOCK_NOT_AVAILABLE) PG_RE_THROW();
+  FlushErrorState();
+  ereport(ERROR,
+          (errcode(ERRCODE_LOCK_NOT_AVAILABLE),
+           errmsg("could not lock what the extension statement is checked "
+                  "against"),
+           errdetail("Another transaction holds a lock on a system catalog or "
+                     "on an extension of this database."),
+           errhint("Try again once that transaction has ended.")));
+}
+
+/*
+ * Locks what the checks of an elevated CREATE, UPDATE or SET SCHEMA look at:
+ * the extension, if it is installed, those it requires, and the catalogs. The
+ * extensions come first, as in DROP EXTENSION, which locks one and then writes
+ * to the catalogs. Before that, where the statement needs it, the schema of the
+ * extensions is made: that waits for a catalog too.
+ */
+static void lock_for_script(const char *name, bool installed, bool schema) {
+  MemoryContext context = CurrentMemoryContext;
+  int           nestlevel = begin_bounded_wait();
+
+  PG_TRY();
+  {
+    ListCell *lc;
+
+    if (schema) ensure_schema();
+    if (installed) lock_extension(name);
+    foreach (lc, required_extensions(name)) {
+      /* One that is not installed, the script does not get to rely on. */
+      if (extension_rows(lfirst(lc)) != NIL) lock_extension(lfirst(lc));
+    }
+    lock_object_catalogs();
+  }
+  PG_CATCH();
+  {
+    rethrow_lock_wait(context);
+  }
+  PG_END_TRY();
+  end_bounded_wait(nestlevel);
+}
+
+/*
+ * Locks the extensions an elevated DROP EXTENSION names, and returns whether
+ * there is any to drop. Where there is none, it takes no lock: the statement is
+ * then not to run as the superuser, so that one that appears meanwhile is not
+ * dropped unchecked. Where only some are missing, pg_extension is locked for
+ * those.
+ */
+static bool lock_for_drop(const DropStmt *drop, List *names) {
+  MemoryContext context = CurrentMemoryContext;
+  int           nestlevel;
+  bool          installed = false;
+  ListCell     *lc;
+
+  foreach (lc, names) {
+    if (extension_rows(lfirst(lc)) != NIL)
+      installed = true;
+    else if (!drop->missing_ok)
+      ereport(ERROR, (errcode(ERRCODE_UNDEFINED_OBJECT),
+                      errmsg("extension \"%s\" does not exist",
+                             (char *)lfirst(lc))));
+  }
+  if (!installed) return false;
+
+  nestlevel = begin_bounded_wait();
+  PG_TRY();
+  {
+    foreach (lc, names)
+      lock_extension(lfirst(lc));
+  }
+  PG_CATCH();
+  {
+    rethrow_lock_wait(context);
+  }
+  PG_END_TRY();
+  end_bounded_wait(nestlevel);
+  return true;
 }
 
 /*
@@ -493,9 +628,9 @@ static PlannedStmt *prepare_create(PlannedStmt *pstmt, bool elevate) {
     given = true;
   }
 
-  if (fixed == NULL && elevate) ensure_schema();
-  namespace = get_namespace_oid(schema, false);
-  if (elevate) lock_object_catalogs();
+  if (elevate) lock_for_script(stmt->extname, false, fixed == NULL);
+  namespace = fixed != NULL ? get_namespace_oid(schema, false)
+                            : extensions_schema();
   require_superusers_schema(namespace);
   require_superusers_objects(namespace);
   require_safe_dependencies(stmt->extname);
@@ -588,21 +723,14 @@ bool origin_handle_extension_stmt(Node *stmt, const utility_hook_args *args,
 
       if (strcmp(((AlterObjectSchemaStmt *)stmt)->newschema, ORIGIN_SCHEMA) != 0)
         refuse_schema(name, ORIGIN_SCHEMA);
-      if (elevate) ensure_schema();
-      target = get_namespace_oid(ORIGIN_SCHEMA, false);
-      if (elevate) {
-        lock_extension(name);
-        lock_object_catalogs();
-      }
+      if (elevate) lock_for_script(name, true, true);
+      target = extensions_schema();
       require_superusers_members(name);
       require_superusers_schema(target);
       require_superusers_objects(target);
       require_safe_dependencies(name);
     } else {
-      if (elevate) {
-        lock_extension(name);
-        lock_object_catalogs();
-      }
+      if (elevate) lock_for_script(name, true, false);
       /* Another session can have dropped it since it was looked up. */
       if (!OidIsValid(get_extension_oid(name, true)))
         ereport(ERROR, (errcode(ERRCODE_UNDEFINED_OBJECT),
@@ -626,9 +754,10 @@ bool origin_handle_extension_stmt(Node *stmt, const utility_hook_args *args,
                     (char *)linitial(names)),
              errhint("Drop what depends on it first.")));
 
+  if (elevate && IsA(stmt, DropStmt))
+    elevate = lock_for_drop((DropStmt *)stmt, names);
+
   if (elevate && IsA(stmt, DropStmt)) {
-    foreach (lc, names)
-      lock_extension((char *)lfirst(lc));
     foreach (lc, names)
       require_superusers_members((char *)lfirst(lc));
   }
