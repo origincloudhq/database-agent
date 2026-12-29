@@ -2592,8 +2592,6 @@ fn a_restore_to_a_point_in_time_gives_the_rows_of_that_time_and_a_database_of_it
     source.wait_complete();
     assert_eq!(source.rows(), "one,two");
     source.check_is_its_own();
-    let reports = source.db.stub.reports().join("\n");
-    assert!(reports.contains(r#""state":"fetching""#), "{reports}");
     assert_eq!(source.writes(), written, "the source was written to");
 
     // Complete also after a restart, which does not restore again.
@@ -2717,6 +2715,11 @@ fn a_kill_at_any_step_of_a_restore_is_made_good_by_the_next_start() {
         );
         let c = &source.db.c;
         c.wait_step(step);
+        // Seen while the agent is held here: a small fetch is over before the
+        // next report may be sent.
+        if step == "restore-fetch" {
+            source.wait_restore("fetching", |r| r["state"] == "fetching");
+        }
         c.kill();
         c.start();
         assert!(docker(&["exec", &c.name, "touch", "/tmp/origin-agent-resume"]).ok);
