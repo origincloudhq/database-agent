@@ -330,6 +330,11 @@ deletes no object.
 - **Every minute a segment is closed,** on an idle database too: the agent commits a small
   transaction of its own, in no database of the customer's, and switches to the next
   segment.
+- **That transaction leaves a mark:** it writes the time into `origin_agent`, the agent's own
+  database, which no customer can connect to, in place of the mark before. A mark never goes
+  back: a clock set back leaves it as it was. So restored data says by itself up to when it
+  reaches. A database of that name that is not the superuser's is left alone, and there is
+  no mark.
 - **Under `log/`** of the bucket, as WAL-G names it. A segment that is there with the same
   content counts as archived; one with other content is never overwritten
   (`log_conflict`).
@@ -373,7 +378,9 @@ into a WAL-G prefix of the backup's own: `scheduled/{id}/` or `on-demand/{id}/`.
   of files names, the one with `pg_control`, and the sentinel); every segment of the log
   from its start to its end is in `log/`; for `on_demand`, those segments and the
   timeline's history file are copied into the backup's own prefix, so that it can be
-  restored from there alone. Last, `backup.json` is written and read back. That the engine
+  restored from there alone. Last, `backup.json` is written and read back. It also says
+  which cluster the backup is of (`cluster`, for PostgreSQL the system identifier) and the
+  newest mark when the engine began it (`mark`). That the engine
   starts from the backup is not checked: only a restore shows it.
 - **A failed attempt is repeated**, after 1 second and then twice as long each time, at most
   a minute, until `give_up_at`. Then the backup is `failed`, with the reason of the last

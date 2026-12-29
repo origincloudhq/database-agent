@@ -1778,6 +1778,12 @@ impl Reporting {
 
 const STORAGE: &str = "https://stub:9000";
 
+const AGENT_DATABASE: &str = "origin_agent";
+
+/// The mark, as `backup.json` writes a time.
+const MARK: &str =
+    "SELECT to_char(at AT TIME ZONE 'UTC', 'YYYY-MM-DD\\\"T\\\"HH24:MI:SS\\\"Z\\\"') FROM mark";
+
 fn all_archived(a: &Value) -> bool {
     a["backlog_bytes"] == 0 && a.get("reason").is_none() && a.get("restorable_until").is_some()
 }
@@ -1838,6 +1844,53 @@ fn the_log_is_archived_from_the_location_on_and_the_location_stays() {
             .any(|r| r.starts_with("DELETE"))
     );
     db.assert_says_no_secret();
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn the_mark_advances_every_minute_and_never_goes_back() {
+    let db = Reporting::start();
+    let c = &db.c;
+    db.next();
+    let in_agent_database = |sql: &str| {
+        let out = c.superuser_sql(&format!("\\c {AGENT_DATABASE}\n{sql}"));
+        assert!(out.ok, "{}", out.stderr);
+        out.stdout.trim().to_owned()
+    };
+    let marks = || in_agent_database("SELECT at FROM mark");
+    // Which transaction wrote the row.
+    let written_by = || in_agent_database("SELECT xmin FROM mark");
+    assert_eq!(marks(), "");
+    db.locate(STORAGE, BUCKET);
+    until("a mark", c, || !marks().is_empty());
+    let first = marks();
+    until("the next mark", c, || marks() != first);
+    assert_eq!(
+        in_agent_database(&format!(
+            "SELECT count(*), bool_and(at > '{first}' AND at <= now()) FROM mark"
+        )),
+        "1|t"
+    );
+
+    // As after a clock that was set back: the mark is ahead of the time.
+    in_agent_database("UPDATE mark SET at = '2100-01-01T00:00:00Z'");
+    let ahead = (marks(), written_by());
+    until("a transaction of the agent's", c, || {
+        written_by() != ahead.1
+    });
+    assert_eq!(marks(), ahead.0);
+
+    // Nothing of it is the customer's to reach.
+    assert!(
+        !c.sql_as("admin", PASSWORD_A, AGENT_DATABASE, "SELECT at FROM mark")
+            .ok
+    );
+    assert_eq!(
+        c.superuser_sql("SELECT to_regclass('public.mark') IS NULL")
+            .stdout
+            .trim(),
+        "t"
+    );
 }
 
 #[test]
@@ -2075,8 +2128,8 @@ impl Reporting {
 }
 
 /// Restores the on-demand backup `id` from its own prefix alone, in the agent's
-/// container, and returns what `sql` says there.
-fn restored(c: &Container, id: &str, name: &str, sql: &str) -> String {
+/// container, and returns what `sql` says there in `database`.
+fn restored(c: &Container, id: &str, name: &str, database: &str, sql: &str) -> String {
     let script = format!(
         r#"set -e
 export WALG_S3_PREFIX=s3://{BUCKET}/on-demand/{id} AWS_ENDPOINT={STORAGE} AWS_REGION=r1
@@ -2103,7 +2156,7 @@ rm -f $d/data/postgresql.auto.conf
 rm -rf $d/data/conf.d
 touch $d/data/recovery.signal
 $bin/pg_ctl -D $d/data -l $d/log -w start >&2 || {{ cat $d/log >&2; exit 1; }}
-$bin/psql -h $d -U postgres -d postgres -Atc "{sql}"
+$bin/psql -h $d -U postgres -d {database} -Atc "{sql}"
 $bin/pg_ctl -D $d/data -m immediate stop >&2
 rm -rf $d
 "#,
@@ -2171,9 +2224,19 @@ fn each_backup_asked_for_is_taken_once_and_an_on_demand_one_stands_alone() {
     let name = record["name"].as_str().unwrap();
     // The log in `log/` is not asked for.
     assert_eq!(
-        restored(c, "mine-1", name, "SELECT count(*) FROM t"),
+        restored(c, "mine-1", name, "postgres", "SELECT count(*) FROM t"),
         "500000"
     );
+
+    // It says which cluster it is of, and the newest mark when it was begun,
+    // which the restored data carries.
+    let cluster = c.system_identifier_while_running().unwrap();
+    assert_eq!(record["cluster"], cluster.as_str(), "{record}");
+    let mark = record["mark"].as_str().expect("a mark");
+    assert!(mark <= record["completed_at"].as_str().unwrap(), "{record}");
+    let carried = restored(c, "mine-1", name, AGENT_DATABASE, MARK);
+    assert_eq!(carried.len(), mark.len(), "{carried}");
+    assert!(carried.as_str() >= mark, "{carried} {record}");
 
     // Neither a repeat nor a restart takes one again.
     let sentinels = db.taken("_backup_stop_sentinel.json");

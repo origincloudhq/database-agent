@@ -97,6 +97,12 @@ impl PostgresEngine {
             .ok()
             .and_then(|rows| rows.first()?.first()?.parse().ok())
             .ok_or_else(unavailable)?;
+        // One asked for before the first minute has passed leaves the mark.
+        let mark = match self.mark() {
+            Ok(None) => self.leave_mark().and_then(|_| self.mark()),
+            found => found,
+        }
+        .map_err(|_| unavailable())?;
         let engine = [
             (
                 "PGHOST",
@@ -135,6 +141,8 @@ impl PostgresEngine {
             log_from: sentinel.start_wal_file_name,
             log_to: sentinel.end_wal_file_name,
             restorable_from: (finished + Duration::from_nanos(999_999_999)).as_secs(),
+            cluster: cluster.to_string(),
+            mark,
             size_bytes,
             data_bytes: sentinel
                 .data_catalog_size

@@ -68,6 +68,7 @@ impl PostgresEngine {
             false,
             SQL_TIMEOUT,
         )?;
+        self.ensure_mark_table()?;
         files::write_atomic(
             &marker,
             "The agent's sessions are in a database of its own.\n",
