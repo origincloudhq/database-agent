@@ -94,6 +94,11 @@ pub struct BaseBackup {
     /// The end of the backup, rounded up to a full second, in seconds since
     /// 1970.
     pub restorable_from: u64,
+    /// What the engine tells its cluster from every other by.
+    pub cluster: String,
+    /// The newest mark when the backup began, in RFC 3339; `None` for a cluster
+    /// without the agent's database.
+    pub mark: Option<String>,
     /// What its objects take up.
     pub size_bytes: u64,
     /// The size of the data directory.

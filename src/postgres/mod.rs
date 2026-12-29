@@ -16,6 +16,7 @@ mod backup_push;
 mod client;
 mod defaults;
 mod logs;
+mod mark;
 mod output;
 mod params;
 mod recovery;
@@ -258,14 +259,15 @@ impl PostgresEngine {
                 .and_then(|row| row.into_iter().next())
                 .ok_or_else(|| Error::Engine("closing a segment returned nothing".into()))
         };
-        // A message of a transaction: its commit is in the log, with a time,
-        // and in no database of the customer's.
-        let before = first(
-            "SELECT ceil(extract(epoch FROM clock_timestamp()))::bigint - 1, \
-                    pg_logical_emit_message(true, 'origin-database-agent', '')",
-        )?
-        .parse()
-        .map_err(|_| Error::Engine("the engine's time is not a number".into()))?;
+        let before = first("SELECT ceil(extract(epoch FROM clock_timestamp()))::bigint - 1")?
+            .parse()
+            .map_err(|_| Error::Engine("the engine's time is not a number".into()))?;
+        // The transaction leaves the mark. Without a database of the agent's
+        // own it is a message: its commit is in the log, with a time, and in
+        // no database of the customer's.
+        if !self.leave_mark()? {
+            first("SELECT pg_logical_emit_message(true, 'origin-database-agent', '')")?;
+        }
         // The segment the log is in now holds the commit, or comes after it.
         let segment =
             first("SELECT pg_walfile_name(pg_current_wal_insert_lsn()), pg_switch_wal()")?;

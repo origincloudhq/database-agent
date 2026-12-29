@@ -61,6 +61,13 @@ pub(crate) struct Record {
     pub completed_at: String,
     pub size_bytes: u64,
     pub data_bytes: u64,
+    /// The engine's name for its cluster; a backup of an earlier version has
+    /// none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster: Option<String>,
+    /// The newest mark when the engine began the backup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark: Option<String>,
 }
 
 pub(super) struct Attempt<'a> {
@@ -124,6 +131,8 @@ impl Attempt<'_> {
             completed_at: time::format_utc(SystemTime::now()),
             size_bytes,
             data_bytes: base.data_bytes,
+            cluster: Some(base.cluster),
+            mark: base.mark,
         };
         let text = serde_json::to_string(&record).expect("plain data");
         self.put_text(&text, &own, RECORD, deadline)?;
@@ -261,6 +270,14 @@ fn segments(from: &str, to: &str) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_record_without_cluster_and_mark_reads_and_is_written_as_before() {
+        let text = r#"{"id":"a","kind":"scheduled","engine":"postgresql","engine_version":"18","name":"base_01","log_from":"000000010000000000000001","log_to":"000000010000000000000001","started_at":"2026-12-29T02:15:00Z","restorable_from":"2026-12-29T02:16:00Z","completed_at":"2026-12-29T02:16:01Z","size_bytes":1,"data_bytes":2}"#;
+        let record: Record = serde_json::from_str(text).unwrap();
+        assert_eq!((&record.cluster, &record.mark), (&None, &None));
+        assert_eq!(serde_json::to_string(&record).unwrap(), text);
+    }
 
     #[test]
     fn the_segments_of_a_range_have_no_gap() {
