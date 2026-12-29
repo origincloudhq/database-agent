@@ -9,6 +9,8 @@
 
 use crate::error::{Error, Result};
 use crate::proc;
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -98,25 +100,31 @@ impl Client {
 
     /// As `exec_in`, in a database whose name is anyone's choice and until the
     /// time `deadline` gives, which is asked again while it runs. `None` when
-    /// it ran out. The rows are split into fields.
+    /// it ran out. The rows are split into fields, so no value asked for may
+    /// hold a name as it is.
     pub fn rows_until(
         &self,
-        database: &str,
+        database: &[u8],
         sql: &str,
         deadline: &mut dyn FnMut() -> Instant,
     ) -> Result<Option<Vec<Vec<String>>>> {
         // As a connection string: `psql` would take a name with `=` for one.
-        let database = format!(
-            "dbname='{}'",
-            database.replace('\\', "\\\\").replace('\'', "\\'")
-        );
-        proc::run_group_with_input(self.psql(&database), Some(sql.as_bytes()), deadline)?
+        let mut connection = b"dbname='".to_vec();
+        for &byte in database {
+            if matches!(byte, b'\\' | b'\'') {
+                connection.push(b'\\');
+            }
+            connection.push(byte);
+        }
+        connection.push(b'\'');
+        let psql = self.psql(OsStr::from_bytes(&connection));
+        proc::run_group_with_input(psql, Some(sql.as_bytes()), deadline)?
             .map(|out| answer(out, false).map(|text| split(&text)))
             .transpose()
     }
 
     /// `psql` with the agent's settings, reading its SQL from its standard input.
-    fn psql(&self, database: &str) -> Command {
+    fn psql(&self, database: impl AsRef<OsStr>) -> Command {
         let mut cmd = self.command("psql");
         cmd.args([
             "-X",
@@ -131,7 +139,8 @@ impl Client {
         .args(["-F", &FIELD.to_string(), "-R", &RECORD.to_string()])
         .arg("-h")
         .arg(&self.socket_dir)
-        .args(["-U", "postgres", "-d", database, "-f", "-"])
+        .args(["-U", "postgres", "-f", "-", "-d"])
+        .arg(database)
         .env("PGCONNECT_TIMEOUT", "5")
         .env(
             "PGOPTIONS",

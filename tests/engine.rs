@@ -3098,8 +3098,51 @@ fn run(c: &Container, database: &str, sql: &str) {
     assert!(out.ok, "{sql}: {}", out.stderr);
 }
 
+/// Functions of the data where the checks could call them: each one raises in
+/// an engine that archives nothing, as in a test.
+fn booby_trap(c: &Container) {
+    run(
+        c,
+        "trap",
+        "CREATE FUNCTION public.ran() RETURNS void LANGUAGE plpgsql AS $$
+         BEGIN
+           IF current_setting('archive_mode') = 'off' THEN RAISE 'code of the data ran'; END IF;
+         END $$;
+         -- Better matches than the ones in pg_catalog.
+         CREATE FUNCTION public.format(text, text) RETURNS text LANGUAGE plpgsql AS $$
+         BEGIN PERFORM public.ran(); RETURN pg_catalog.format($1, $2); END $$;
+         CREATE FUNCTION public.format(text, name, name) RETURNS text LANGUAGE plpgsql AS $$
+         BEGIN PERFORM public.ran(); RETURN pg_catalog.format($1, $2, $3); END $$;
+         CREATE FUNCTION public.pg_relation_filepath(oid) RETURNS text LANGUAGE plpgsql AS $$
+         BEGIN PERFORM public.ran(); RETURN pg_catalog.pg_relation_filepath($1::regclass); END $$;
+         -- Harmless while the indexes are made, which the planner then runs.
+         CREATE FUNCTION public.folded(int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS $$
+         BEGIN RETURN $1; END $$;
+         CREATE TABLE trapped AS SELECT 1 AS v;
+         CREATE MATERIALIZED VIEW trapped_view AS SELECT 1 AS v;
+         CREATE INDEX ON trapped ((v + public.folded(1)));
+         CREATE INDEX ON trapped (v) WHERE public.folded(1) = 1;
+         CREATE INDEX ON trapped_view ((v + public.folded(1)));
+         CREATE INDEX ON trapped_view (v) WHERE public.folded(1) = 1;
+         CREATE OR REPLACE FUNCTION public.folded(int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS $$
+         BEGIN PERFORM public.ran(); RETURN $1; END $$;",
+    );
+    // One that holds its table for itself, and makes the checks end it.
+    run(
+        c,
+        "trap",
+        "BEGIN; CREATE TABLE held (v int); PREPARE TRANSACTION 'held';",
+    );
+}
+
 /// What would run something of the data's in a test, or be taken for damage.
 fn awkward(c: &Container) {
+    alter_system(c, &["max_prepared_transactions = 10"]);
+    c.stop();
+    c.start();
+    c.wait_runs(3);
+    // Names may hold what separates the fields and rows of an answer.
+    run(c, "postgres", r#"CREATE DATABASE U&"odd\001E\001Fname""#);
     for database in ["trap", "closed", "gone", "\"a=b c\""] {
         run(c, "postgres", &format!("CREATE DATABASE {database}"));
     }
@@ -3123,6 +3166,14 @@ fn awkward(c: &Container) {
          CREATE SUBSCRIPTION calls CONNECTION 'host=stub port=9999 dbname=x' PUBLICATION p WITH (connect = false);
          ALTER SUBSCRIPTION calls ENABLE;",
     );
+    run(
+        c,
+        "trap",
+        r#"CREATE TABLE U&"odd\001E\001Fname" (v int);
+           CREATE TABLE bare ();
+           INSERT INTO bare DEFAULT VALUES;"#,
+    );
+    booby_trap(c);
     // Lets no one in where the engine archives nothing, as in a test.
     run(
         c,
@@ -3238,7 +3289,14 @@ fn a_restore_test_of_a_good_backup_passes_and_runs_nothing_of_it() {
     assert!(verdict.get("reason").is_none(), "{verdict}");
     source.check_test_said_and_did_nothing_else(before, written);
     let logs = source.db.c.logs();
-    for name in ["od'd", "a=b c", "parted", "the login trigger ran"] {
+    for name in [
+        "od'd",
+        "a=b c",
+        "parted",
+        "trapped",
+        "the login trigger ran",
+        "code of the data ran",
+    ] {
         assert!(!logs.contains(name), "{name}: {logs}");
     }
 

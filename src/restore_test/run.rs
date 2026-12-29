@@ -46,6 +46,8 @@ pub fn run(mut context: Context, test: &RestoreTest, engine: &mut PostgresEngine
         let note = match test.claim(&want.id) {
             Ok(Some(note)) => note,
             Ok(None) => {
+                // Back to the volume's own id, its report is set up again.
+                last_id = None;
                 in_use(test, &want.id);
                 context.wait(Duration::from_secs(1));
                 continue;

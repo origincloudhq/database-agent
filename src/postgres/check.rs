@@ -2,10 +2,13 @@
 //! The restored data is judged by itself and by what the agent recorded.
 //!
 //! Nothing of the customer's runs: no event trigger, subscription or
-//! autovacuum, and no setting stored for a role or a database. No text of the
+//! autovacuum, and no setting stored for a role or a database. The sessions
+//! are the superuser's in the customer's databases, so they find functions and
+//! operators in `pg_catalog` alone, and read a customer's table without the
+//! planner, which would run what its indexes are made of. No text of the
 //! engine's and no name of an object leaves this module.
 
-use super::client::{AGENT_DATABASE, Client, Readiness, quote_ident};
+use super::client::{AGENT_DATABASE, Client, Readiness};
 use super::recovery::stop_restored;
 use super::{PostgresEngine, mark};
 use crate::backup::Reason;
@@ -30,9 +33,10 @@ const QUIET: &[(&str, &str)] = &[
     ("autovacuum_multixact_freeze_max_age", "2000000000"),
 ];
 
-/// Over whatever is stored for the role: what would run something of the
-/// data's, hide damage, or read a table by other than all of its pages.
-const SESSION: &str = "-c event_triggers=off -c ignore_checksum_failure=off \
+/// Over the agent's usual settings and whatever is stored for the role: what
+/// would run something of the data's, hide damage, or read a table by other
+/// than all of its pages.
+const SESSION: &str = "-c search_path=pg_catalog -c event_triggers=off -c ignore_checksum_failure=off \
      -c zero_damaged_pages=off -c ignore_system_indexes=off -c session_replication_role=origin \
      -c session_preload_libraries= -c local_preload_libraries= -c temp_tablespaces= \
      -c enable_indexscan=off -c enable_indexonlyscan=off -c enable_bitmapscan=off \
@@ -52,7 +56,8 @@ const STORED: &str = "c.relkind IN ('r', 'i', 'm', 't', 'S') AND c.relpersistenc
 
 struct Database {
     oid: String,
-    name: String,
+    /// As the bytes it is: a name may hold any but zero.
+    name: Vec<u8>,
 }
 
 type Rows = Vec<Vec<String>>;
@@ -73,31 +78,62 @@ struct Session<'a, 'd> {
 }
 
 impl Session<'_, '_> {
-    /// The rows of `sql` in `database`. A failure has `reason`, unless it says
-    /// more; `what` is all that is said of it.
+    /// The rows of `sql` in `database`. A failure has `reason`, unless the
+    /// engine's error code says otherwise; `what` is all that is said of it.
     fn ask(
         &mut self,
-        database: &str,
+        database: &[u8],
         sql: &str,
         reason: Reason,
         what: &str,
     ) -> Result<Rows, Failure> {
         let deadline = &mut *self.deadline;
+        // An error is then its code alone, which names nothing.
+        let sql = format!("\\set VERBOSITY sqlstate\n{sql}");
         match self
             .client
-            .rows_until(database, sql, &mut || deadline(Call::BaseBackup))
+            .rows_until(database, &sql, &mut || deadline(Call::BaseBackup))
         {
             Ok(Some(rows)) => Ok(rows),
             Ok(None) => Err(failure(Reason::TimedOut, what)),
             Err(_) if self.client.ready() != Readiness::Ready => {
                 Err(failure(Reason::EngineUnavailable, what))
             }
-            // The message is not kept: it names what it read.
-            Err(e) if e.to_string().contains("could not open file") => {
-                Err(failure(Reason::FilesMissing, what))
+            Err(e) => {
+                let message = e.to_string();
+                let code = error_code(&message);
+                let found = failed_for(reason, code);
+                let code = code.unwrap_or("none");
+                Err(failure(found, &format!("{what}, error code {code}")))
             }
-            Err(_) => Err(failure(reason, what)),
         }
+    }
+}
+
+/// The SQLSTATE in what `psql` said, when the engine refused a statement.
+fn error_code(message: &str) -> Option<&str> {
+    let code = message.split_once("ERROR:  ")?.1.get(..5)?;
+    code.bytes()
+        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        .then_some(code)
+}
+
+/// Why a statement failed, of which `expected` is what it says of the backup.
+/// Only an error that is the data's says that it is damaged, which is final:
+/// a lack of memory or space, or a session that could not be opened, says
+/// nothing of the backup and is tried again.
+fn failed_for(expected: Reason, code: Option<&str>) -> Reason {
+    match code {
+        // A write that fails is tried again whatever it failed for.
+        _ if expected == Reason::WriteFailed => expected,
+        Some("58P01") => Reason::FilesMissing,
+        // Internal errors and corruption, a value that is none, a failed read.
+        Some(code) if code.starts_with("XX") || code.starts_with("22") || code == "58030" => {
+            expected
+        }
+        _ if expected != Reason::DataDamaged => expected,
+        Some(_) => Reason::Internal,
+        None => Reason::EngineUnavailable,
     }
 }
 
@@ -126,7 +162,7 @@ impl PostgresEngine {
         self.with_restored(deadline, |session| {
             check_contents(session, expected, data_until, checked)?;
             log::step("restore-test-write");
-            let database = session.client.database();
+            let database = session.client.database().as_bytes();
             session.ask(
                 database,
                 &format!(
@@ -140,7 +176,7 @@ impl PostgresEngine {
             Ok(())
         })?;
         self.with_restored(deadline, |session| {
-            let database = session.client.database();
+            let database = session.client.database().as_bytes();
             let read = session.ask(
                 database,
                 &format!("SELECT count(*) FROM {WRITTEN}"),
@@ -211,11 +247,24 @@ impl PostgresEngine {
         // Its output names files of the data: none of it is kept.
         match proc::run_group(cmd, &mut || deadline(Call::BaseBackup)) {
             Ok(Some(out)) if out.status.success() => Ok(()),
-            Ok(Some(_)) => Err(failure(Reason::DataDamaged, "a checksum is wrong")),
+            Ok(Some(out)) if says_damaged(&out.stderr) => {
+                Err(failure(Reason::DataDamaged, "a page is damaged"))
+            }
+            Ok(Some(_)) => Err(failure(Reason::Internal, "the checksums cannot be checked")),
             Ok(None) => Err(failure(Reason::TimedOut, "the checksums are not checked")),
             Err(e) => Err(failure(Reason::Internal, &e.to_string())),
         }
     }
+}
+
+/// Whether what `pg_checksums` wrote finds fault with a page: a checksum that
+/// is wrong, or a file that ends within one. Any other failure says nothing of
+/// the data.
+fn says_damaged(stderr: &str) -> bool {
+    stderr.lines().any(|line| {
+        line.contains("checksum verification failed")
+            || (line.contains("could not read block") && line.contains(": read "))
+    })
 }
 
 fn await_ready(child: &mut Child, client: &Client, deadline: &mut Deadline) -> Result<(), Failure> {
@@ -246,7 +295,8 @@ fn check_contents(
     data_until: &mut Option<String>,
     checked: &mut dyn FnMut(),
 ) -> Result<(), Failure> {
-    let own = session.client.database();
+    let agent = session.client.database() == AGENT_DATABASE;
+    let own = session.client.database().as_bytes();
     let cannot = "the engine cannot be asked";
     // Nothing that is stored is in the way of the sessions that follow.
     session.ask(
@@ -270,7 +320,7 @@ fn check_contents(
         return Err(failure(Reason::WrongData, "it is another cluster"));
     }
 
-    if own == AGENT_DATABASE {
+    if agent {
         let marks = session.ask(own, mark::NEWEST, Reason::DataDamaged, "the mark")?;
         *data_until = value(&marks).map(str::to_owned);
     }
@@ -312,21 +362,23 @@ fn check_contents(
 /// Every database that takes connections, each with its directory, and able to
 /// take the agent's.
 fn databases(session: &mut Session) -> Result<Vec<Database>, Failure> {
-    let own = session.client.database();
+    let own = session.client.database().as_bytes();
     let what = "the databases cannot be listed";
     let listed = session.ask(
         own,
         &format!(
-            "SELECT oid, dattablespace, datallowconn, datname FROM pg_database \
-             WHERE datconnlimit <> {INVALID_LIMIT} ORDER BY oid"
+            "SELECT oid, dattablespace, datallowconn, encode(namesend(datname), 'hex') \
+             FROM pg_database WHERE datconnlimit <> {INVALID_LIMIT} ORDER BY oid"
         ),
         Reason::DataDamaged,
         what,
     )?;
     let mut databases = Vec::with_capacity(listed.len());
     for row in listed {
+        let unreadable = || failure(Reason::DataDamaged, what);
         let [oid, tablespace, allows, name] =
-            <[String; 4]>::try_from(row).map_err(|_| failure(Reason::DataDamaged, what))?;
+            <[String; 4]>::try_from(row).map_err(|_| unreadable())?;
+        let name = from_hex(&name).ok_or_else(unreadable)?;
         let database = Database { oid, name };
         if tablespace == DEFAULT_TABLESPACE {
             let there = session.ask(
@@ -343,8 +395,9 @@ fn databases(session: &mut Session) -> Result<Vec<Database>, Failure> {
             session.ask(
                 own,
                 &format!(
-                    "ALTER DATABASE {} ALLOW_CONNECTIONS true",
-                    quote_ident(&database.name)
+                    "SELECT format('ALTER DATABASE %I ALLOW_CONNECTIONS true', datname) \
+                     FROM pg_database WHERE oid = {} \\gexec",
+                    database.oid
                 ),
                 Reason::EngineUnavailable,
                 "a database cannot be opened",
@@ -353,6 +406,16 @@ fn databases(session: &mut Session) -> Result<Vec<Database>, Failure> {
         databases.push(database);
     }
     Ok(databases)
+}
+
+fn from_hex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(text.get(at..at + 2)?, 16).ok())
+        .collect()
 }
 
 /// Reads every table of `database` to its end.
@@ -375,25 +438,78 @@ fn read_tables(
     let tables = session.ask(
         &database.name,
         &format!(
-            "SELECT format('%I.%I', n.nspname, c.relname) FROM pg_class c \
-             JOIN pg_namespace n ON n.oid = c.relnamespace \
-             WHERE {STORED} AND c.relkind IN ('r', 'm', 't') AND c.relispopulated \
-             ORDER BY c.oid"
+            "SELECT c.oid FROM pg_class c WHERE {STORED} \
+             AND c.relkind IN ('r', 'm', 't') AND c.relispopulated ORDER BY c.oid"
         ),
         Reason::DataDamaged,
         what,
     )?;
     for table in tables {
-        let Some(table) = table.first() else {
+        let Some(oid) = table.first() else {
             continue;
         };
+        // The statement is made and run in the engine, so that no name comes
+        // here. `COPY` reads the rows and their large values without the
+        // planner. It takes no TOAST table, which has nothing of the
+        // customer's that the planner could run.
         session.ask(
             &database.name,
-            &format!("SELECT count(*) FROM ONLY {table}"),
+            &format!(
+                "SELECT format(CASE c.relkind \
+                 WHEN 't' THEN 'SELECT count(*) FROM ONLY %I.%I' \
+                 ELSE 'COPY %I.%I TO ''/dev/null''' END, n.nspname, c.relname) \
+                 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE c.oid = {oid} \\gexec"
+            ),
             Reason::DataDamaged,
             what,
         )?;
         checked();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_error_of_the_data_says_that_it_is_damaged() {
+        let found = |message: &str| failed_for(Reason::DataDamaged, error_code(message));
+        for code in ["XX000", "XX001", "XX002", "22021", "58030"] {
+            let message = format!("engine: psql:<stdin>:2: ERROR:  {code}");
+            assert_eq!(found(&message), Reason::DataDamaged, "{code}");
+        }
+        assert_eq!(found("ERROR:  58P01"), Reason::FilesMissing);
+        // No memory, no space, too many sessions, cancelled.
+        for code in ["53200", "53100", "53300", "57014", "42501"] {
+            assert_eq!(found(&format!("ERROR:  {code}")), Reason::Internal);
+        }
+        assert_eq!(
+            found("psql: error: connection to server failed: FATAL:  out of memory"),
+            Reason::EngineUnavailable
+        );
+        assert_eq!(
+            failed_for(Reason::WriteFailed, Some("58P01")),
+            Reason::WriteFailed
+        );
+    }
+
+    #[test]
+    fn pg_checksums_finds_damage_only_in_a_page() {
+        assert!(says_damaged(
+            "pg_checksums: error: checksum verification failed in file \"a\", block 0: \
+             calculated checksum 1 but block contains 2"
+        ));
+        assert!(says_damaged(
+            "pg_checksums: error: could not read block 3 in file \"a\": read 100 of 8192"
+        ));
+        for other in [
+            "pg_checksums: error: could not read block 3 in file \"a\": Input/output error",
+            "pg_checksums: error: could not open file \"a\": Too many open files",
+            "pg_checksums: error: out of memory",
+        ] {
+            assert!(!says_damaged(other), "{other}");
+        }
+    }
 }
