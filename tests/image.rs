@@ -767,7 +767,7 @@ fn what_an_elevated_statement_checked_stays_locked_until_its_end() {
     let c = with_database();
     admin(
         &c,
-        "CREATE EXTENSION vector; \
+        "CREATE EXTENSION vector; CREATE EXTENSION postgis; \
          CREATE FUNCTION public.mine() RETURNS int LANGUAGE sql RETURN 1",
     );
     let blocked = |sql: &str, other: &str| {
@@ -789,6 +789,12 @@ fn what_an_elevated_statement_checked_stays_locked_until_its_end() {
         blocked(sql, "CREATE FUNCTION extensions.t() RETURNS int RETURN 1");
     }
 
+    // A required extension is locked as the named one is.
+    blocked(
+        "CREATE EXTENSION postgis_sfcgal",
+        "ALTER EXTENSION postgis ADD FUNCTION public.mine()",
+    );
+
     // Two such statements at once: the second waits, neither deadlocks.
     let second = meanwhile("admin", "SET lock_timeout = '1s'; CREATE EXTENSION hstore");
     let out = admin_session(
@@ -796,7 +802,7 @@ fn what_an_elevated_statement_checked_stays_locked_until_its_end() {
         &format!("BEGIN; CREATE EXTENSION citext;\n{second}\nCOMMIT;"),
     );
     assert!(out.ok, "{}", out.stderr);
-    assert!(out.stderr.contains("lock timeout"), "{}", out.stderr);
+    assert!(out.stderr.contains("could not lock"), "{}", out.stderr);
 }
 
 /// A catalog lock is released before its transaction ends: what a transaction
@@ -850,6 +856,71 @@ fn what_an_open_transaction_has_written_is_checked() {
 
 #[test]
 #[ignore = "needs Docker and the built image"]
+fn a_required_extension_with_members_of_others_is_refused() {
+    let c = with_database();
+    admin(&c, "CREATE EXTENSION postgis");
+    superuser(
+        &c,
+        "\\c appdb\n CREATE FUNCTION public.theirs() RETURNS int RETURN 1; \
+         ALTER FUNCTION public.theirs() OWNER TO admin; \
+         ALTER EXTENSION postgis ADD FUNCTION public.theirs()",
+    );
+    refused(
+        &c,
+        "admin",
+        PASSWORD_A,
+        "CREATE EXTENSION postgis_sfcgal",
+        "extension \"postgis\" has members that are not a superuser's",
+    );
+    superuser(
+        &c,
+        "\\c appdb\n ALTER EXTENSION postgis DROP FUNCTION public.theirs()",
+    );
+    admin(&c, "CREATE EXTENSION postgis_sfcgal");
+}
+
+#[test]
+#[ignore = "needs Docker and the built image"]
+fn an_elevated_statement_waits_only_so_long_for_its_locks() {
+    let c = with_database();
+    admin(&c, "CREATE EXTENSION citext");
+    let why = "could not lock what the extension statement is checked against";
+    // No lock_timeout of the session's: the statement brings its own.
+    let held = |lock: &str, sql: &str| {
+        let sql = meanwhile("admin", &format!("SET statement_timeout = '30s'; {sql}"));
+        let out = c.superuser_sql(&format!("\\c appdb\n BEGIN; {lock};\n{sql}\nROLLBACK;"));
+        assert!(out.ok, "{lock}: {}", out.stderr);
+        assert!(out.stderr.contains(why), "{lock}: {}", out.stderr);
+    };
+    held(
+        "LOCK TABLE pg_catalog.pg_proc IN ROW EXCLUSIVE MODE",
+        "CREATE EXTENSION vector",
+    );
+    held(
+        "COMMENT ON EXTENSION citext IS 'held'",
+        "DROP EXTENSION citext",
+    );
+    // A missing extension takes no lock to drop.
+    let missing = meanwhile(
+        "admin",
+        "SET lock_timeout = '1s'; DROP EXTENSION IF EXISTS hstore",
+    );
+    let out = c.superuser_sql(&format!(
+        "\\c appdb\n BEGIN; LOCK TABLE pg_catalog.pg_extension IN EXCLUSIVE MODE;\n{missing}\nROLLBACK;"
+    ));
+    assert!(out.ok, "{}", out.stderr);
+    assert!(!out.stderr.contains("ERROR"), "{}", out.stderr);
+    refused(
+        &c,
+        "admin",
+        PASSWORD_A,
+        "DROP EXTENSION hstore",
+        "extension \"hstore\" does not exist",
+    );
+}
+
+#[test]
+#[ignore = "needs Docker and the built image"]
 fn the_admin_creates_no_extension_it_does_not_name() {
     let c = with_database();
     for name in ["postgis_raster", "vector"] {
@@ -883,6 +954,14 @@ fn only_the_admins_statements_make_the_extensions_schema() {
         "x",
         "CREATE EXTENSION citext",
         "schema \"extensions\" does not exist",
+    );
+    refused_in(
+        &c,
+        "bare",
+        "app",
+        "x",
+        "CREATE EXTENSION citext",
+        "HINT:  The admin makes it",
     );
     assert_eq!(
         superuser(
