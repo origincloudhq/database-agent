@@ -468,8 +468,10 @@ fn the_lock_file_of_an_engine_that_runs_stays() {
     let second = c.agent(&["run"], None);
     assert!(!second.ok, "{}", second.stderr);
     let said = format!("{}{}", second.stdout, second.stderr);
+    // The agent's own lock on the data directory, or the engine's refusal.
     assert!(
-        said.contains(r#"lock file "postmaster.pid" already exists"#),
+        said.contains("is locked by another process")
+            || said.contains(r#"lock file "postmaster.pid" already exists"#),
         "{said}"
     );
     assert_eq!(lock(), before);

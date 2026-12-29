@@ -3,38 +3,124 @@
 //!
 //! The engine takes such a file for another one's when any process has the PID
 //! in it. In a new container the PIDs begin again, so that may be the agent's.
-//! The agent therefore looks for the engine itself, and removes the files when
-//! there is none. It cannot see into another container: the volume is one
-//! container's at a time.
+//! The agent therefore removes the files when no engine runs on the data
+//! directory. Two things tell it:
+//!
+//! - An advisory lock (`flock`) on a file in the data directory, which the
+//!   agent takes before it looks and before it removes anything, and which the
+//!   engine inherits when it is started: every process of the engine holds it
+//!   for as long as it runs, and the kernel releases it when the last of them
+//!   ends. This holds across containers and PID namespaces, which the second
+//!   one cannot see into. When another process holds it, the agent removes
+//!   nothing and does not start an engine.
+//! - A scan of `/proc` for a `postgres` process that works in the data
+//!   directory, which catches an engine that started without the lock (one of
+//!   an older agent) in the agent's own namespace.
+//!
+//! What this does not protect: a file system on which `flock` is not shared
+//! between the hosts that mount it (some network and FUSE file systems keep it
+//! local to one client); there, only the scan is left. Fencing the volume
+//! itself is the orchestrator's.
 
 use crate::error::{Error, Result};
 use crate::log;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
-use std::os::unix::fs::MetadataExt;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
+use std::process::Command;
 
 /// The lock file of the socket, for the port every engine of the agent has.
 const SOCKET_LOCK: &str = ".s.PGSQL.5432.lock";
 
-/// Removes the lock files of the engine on `data` with its socket in
-/// `socket_dir`, unless a process of it still runs: then they are left to the
-/// engine, which refuses a second one on the data directory.
-pub(super) fn clear_stale(data: &Path, socket_dir: &Path) -> Result<()> {
-    if engine_runs_in(data).map_err(Error::io("look for a running engine"))? {
-        return Ok(());
+/// The file in the data directory that carries the `flock`.
+const DATA_LOCK: &str = "origin-agent.lock";
+
+/// The agent's hold on a data directory: no other process holds it while this
+/// lives. An engine started with `inherit_into` keeps it after this is dropped.
+pub(super) struct DataLock {
+    /// `None` when the data directory does not exist: there is nothing to hold.
+    file: Option<File>,
+}
+
+impl DataLock {
+    /// Takes the lock on `data`, or fails when another process holds it.
+    pub(super) fn acquire(data: &Path) -> Result<Self> {
+        let path = data.join(DATA_LOCK);
+        let file = match OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Self { file: None }),
+            Err(e) => return Err(Error::io(format!("open {}", path.display()))(e)),
+        };
+        // SAFETY: the descriptor is open for as long as `file` is.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == ErrorKind::WouldBlock {
+                let said = format!(
+                    "{} is locked by another process: an engine may run on it, in another \
+                     container. Its lock files are left as they are",
+                    data.display()
+                );
+                log::info(&said);
+                return Err(Error::Engine(said));
+            }
+            return Err(Error::io(format!("lock {}", path.display()))(e));
+        }
+        Ok(Self { file: Some(file) })
     }
-    for file in [data.join("postmaster.pid"), socket_dir.join(SOCKET_LOCK)] {
-        match fs::remove_file(&file) {
-            Ok(()) => log::info(&format!(
-                "removed the lock file of an engine that no longer runs: {}",
-                file.display()
-            )),
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(Error::io(format!("remove {}", file.display()))(e)),
+
+    /// Makes `cmd`'s process, and so every process it starts, hold the lock.
+    pub(super) fn inherit_into(&self, cmd: &mut Command) {
+        let Some(fd) = self.file.as_ref().map(AsRawFd::as_raw_fd) else {
+            return;
+        };
+        // SAFETY: only `fcntl`, which is async-signal-safe, runs between the
+        // fork and the exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                // Rust opens files close-on-exec.
+                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
         }
     }
-    Ok(())
+
+    /// Removes the lock files of the engine on `data` with its socket in
+    /// `socket_dir`, unless a process of it still runs: then they are left to
+    /// the engine, which refuses a second one on the data directory.
+    pub(super) fn clear_stale(&self, data: &Path, socket_dir: &Path) -> Result<()> {
+        if engine_runs_in(data).map_err(Error::io("look for a running engine"))? {
+            return Ok(());
+        }
+        for file in [data.join("postmaster.pid"), socket_dir.join(SOCKET_LOCK)] {
+            match fs::remove_file(&file) {
+                Ok(()) => log::info(&format!(
+                    "removed the lock file of an engine that no longer runs: {}",
+                    file.display()
+                )),
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(Error::io(format!("remove {}", file.display()))(e)),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Removes the stale lock files of the engine on `data`, as `DataLock` does,
+/// while holding its lock. Fails, and removes nothing, when another process
+/// holds it.
+pub(super) fn clear_stale(data: &Path, socket_dir: &Path) -> Result<()> {
+    DataLock::acquire(data)?.clear_stale(data, socket_dir)
 }
 
 /// Whether a process of the engine works in `data`: the postmaster, or one it
@@ -131,6 +217,61 @@ mod tests {
     fn end(mut engine: Child) {
         drop(engine.stdin.take());
         engine.wait().unwrap();
+    }
+
+    /// A process that holds the data directory's lock, as an engine of
+    /// another container would, until its input is closed.
+    fn holder(locked: &Locked) -> Child {
+        let path = locked.root.join("data").join(DATA_LOCK);
+        let mut holder = Command::new("flock")
+            .arg("--exclusive")
+            .arg(&path)
+            .args(["sh", "-c", "echo held; read line"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = String::new();
+        std::io::BufRead::read_line(
+            &mut std::io::BufReader::new(holder.stdout.as_mut().unwrap()),
+            &mut said,
+        )
+        .unwrap();
+        assert_eq!(said.trim(), "held");
+        holder
+    }
+
+    #[test]
+    fn nothing_is_removed_while_another_process_holds_the_lock() {
+        let locked = Locked::new("held");
+        let holder = holder(&locked);
+        let kept = clear_stale(&locked.root.join("data"), &locked.root);
+        assert!(kept.is_err());
+        for file in locked.files() {
+            assert!(file.exists(), "{}", file.display());
+        }
+        end(holder);
+        // Released with its holder.
+        locked.clear();
+        for file in locked.files() {
+            assert!(!file.exists(), "{}", file.display());
+        }
+    }
+
+    #[test]
+    fn an_engine_started_with_the_lock_keeps_it_when_the_agent_lets_go() {
+        let locked = Locked::new("inherited");
+        let data = locked.root.join("data");
+        let lock = DataLock::acquire(&data).unwrap();
+        assert!(DataLock::acquire(&data).is_err());
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "read line"]).stdin(Stdio::piped());
+        lock.inherit_into(&mut cmd);
+        let engine = cmd.spawn().unwrap();
+        drop(lock);
+        assert!(DataLock::acquire(&data).is_err());
+        end(engine);
+        assert!(DataLock::acquire(&data).is_ok());
     }
 
     #[test]

@@ -33,6 +33,12 @@ commands drive the agent, and nothing is backed up.
   An engine that was killed leaves its lock files, and the PID in them may be a
   process's again in the next container. The agent removes them before it starts
   the engine, unless a process of the engine still works in the data directory.
+  It also holds an exclusive `flock` on `origin-agent.lock` in the data directory,
+  which the engine's processes inherit: while another container's engine holds it,
+  the agent removes nothing and does not start an engine. The kernel releases it
+  when the last process of the engine ends. A file system that does not share
+  `flock` between the hosts that mount it (some network and FUSE ones) gets no
+  protection from it.
 - **Stops the engine itself.** On `SIGTERM` (what the supervisor sends) it writes a
   checkpoint, so that little is left to write within the grace period, then asks
   PostgreSQL for a fast shutdown (`SIGINT`): sessions are ended, so an open connection
