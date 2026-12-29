@@ -574,7 +574,8 @@ superuser:
 
 - the schema is the superuser's, and no one else can create in it. A `SCHEMA` clause
   naming another one is refused, and so is moving an extension anywhere else;
-- a database that lacks the schema gets it with the first extension. If one of that name
+- a database that lacks the schema gets it with the first extension the admin creates or
+  moves there; another role's statement does not make it. If one of that name
   is there already and is not the superuser's alone, such as one the admin made, the
   statement is refused;
 - `CREATE EXTENSION`, `ALTER EXTENSION ... UPDATE` and `... SET SCHEMA` are refused
@@ -587,10 +588,27 @@ superuser:
 - an extension whose control file fixes a schema of its own cannot be created. That is
   why `postgis_topology` (schema `topology`, which the admin could have made before) is
   not on the list;
+- `CREATE EXTENSION ... CASCADE` is refused for the admin: it would create, as the
+  superuser, extensions the statement does not name. Create the required ones first;
 - `DROP EXTENSION ... CASCADE` is refused for the admin: it would drop, as the
   superuser, what depends on the extension, whoever owns it. Drop the dependents first;
 - `pg_stat_statements`, which the agent manages itself, is the superuser's in every
   database, the admin's own included: the admin can neither drop nor change it.
+
+**What is locked.** The admin's statements are checked against the catalog as it is at
+that moment, in a `REPEATABLE READ` transaction too, and against what transactions still
+open have written to it: such a statement is refused if it would be refused should one of
+them commit, or roll back. What was checked then stays locked until the statement's
+transaction ends:
+
+- for `ALTER EXTENSION ... UPDATE`, `... SET SCHEMA` and `DROP EXTENSION`, the
+  extension: `ALTER EXTENSION ... ADD` and `... DROP` wait;
+- for `CREATE EXTENSION`, `ALTER EXTENSION ... UPDATE` and `... SET SCHEMA`, the
+  system catalogs of schemas and of the objects in them: other sessions can read and
+  write data, and wait to create, alter or drop an object in this database, temporary
+  tables included. Autovacuum of those catalogs waits too.
+
+So don't leave a transaction with such a statement open.
 
 **Restoring a dump.** The admin leaves the schema `extensions` and the agent's own
 `pg_stat_statements`, which new databases have from `template1`, out of it:
