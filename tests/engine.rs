@@ -3174,6 +3174,16 @@ fn awkward(c: &Container) {
            INSERT INTO bare DEFAULT VALUES;"#,
     );
     booby_trap(c);
+    // Healthy, and too large to be written out in some forms: a value as text,
+    // and a row as a whole, with a type that has no binary form.
+    run(
+        c,
+        "trap",
+        "CREATE TABLE large (v bytea);
+         INSERT INTO large SELECT convert_to(repeat('x', 600000000), 'UTF8');
+         CREATE TABLE wide (a bytea, b bytea, c aclitem[]);
+         INSERT INTO wide SELECT v, v, '{postgres=r/postgres}' FROM large;",
+    );
     // Lets no one in where the engine archives nothing, as in a test.
     run(
         c,

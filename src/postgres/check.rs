@@ -88,8 +88,9 @@ impl Session<'_, '_> {
         what: &str,
     ) -> Result<Rows, Failure> {
         let deadline = &mut *self.deadline;
-        // An error is then its code alone, which names nothing.
-        let sql = format!("\\set VERBOSITY sqlstate\n{sql}");
+        // For the error's code. Its text may name what was read, and none of
+        // it is kept.
+        let sql = format!("\\set VERBOSITY verbose\n{sql}");
         match self
             .client
             .rows_until(database, &sql, &mut || deadline(Call::BaseBackup))
@@ -101,9 +102,8 @@ impl Session<'_, '_> {
             }
             Err(e) => {
                 let message = e.to_string();
-                let code = error_code(&message);
-                let found = failed_for(reason, code);
-                let code = code.unwrap_or("none");
+                let found = failed_for(reason, &message);
+                let code = error_code(&message).unwrap_or("none");
                 Err(failure(found, &format!("{what}, error code {code}")))
             }
         }
@@ -122,10 +122,13 @@ fn error_code(message: &str) -> Option<&str> {
 /// Only an error that is the data's says that it is damaged, which is final:
 /// a lack of memory or space, or a session that could not be opened, says
 /// nothing of the backup and is tried again.
-fn failed_for(expected: Reason, code: Option<&str>) -> Reason {
-    match code {
+fn failed_for(expected: Reason, message: &str) -> Reason {
+    match error_code(message) {
         // A write that fails is tried again whatever it failed for.
         _ if expected == Reason::WriteFailed => expected,
+        // A healthy value can be too large to be written out, which the engine
+        // calls an internal error.
+        _ if message.contains("invalid memory alloc request size") => Reason::Internal,
         Some("58P01") => Reason::FilesMissing,
         // Internal errors and corruption, a value that is none, a failed read.
         Some(code) if code.starts_with("XX") || code.starts_with("22") || code == "58030" => {
@@ -438,35 +441,107 @@ fn read_tables(
     let tables = session.ask(
         &database.name,
         &format!(
-            "SELECT c.oid FROM pg_class c WHERE {STORED} \
+            "SELECT c.oid, c.relkind FROM pg_class c WHERE {STORED} \
              AND c.relkind IN ('r', 'm', 't') AND c.relispopulated ORDER BY c.oid"
         ),
         Reason::DataDamaged,
         what,
     )?;
     for table in tables {
-        let Some(oid) = table.first() else {
-            continue;
-        };
-        // The statement is made and run in the engine, so that no name comes
-        // here. `COPY` reads the rows and their large values without the
-        // planner. It takes no TOAST table, which has nothing of the
-        // customer's that the planner could run.
-        session.ask(
-            &database.name,
-            &format!(
-                "SELECT format(CASE c.relkind \
-                 WHEN 't' THEN 'SELECT count(*) FROM ONLY %I.%I' \
-                 ELSE 'COPY %I.%I TO ''/dev/null''' END, n.nspname, c.relname) \
-                 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-                 WHERE c.oid = {oid} \\gexec"
-            ),
-            Reason::DataDamaged,
-            what,
-        )?;
+        let [oid, kind] =
+            <[String; 2]>::try_from(table).map_err(|_| failure(Reason::DataDamaged, what))?;
+        if kind == "t" {
+            // `COPY` takes no TOAST table, which has nothing of the customer's
+            // that the planner could run.
+            session.ask(
+                &database.name,
+                &format!(
+                    "SELECT format('SELECT count(*) FROM ONLY %I.%I', n.nspname, c.relname) \
+                     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+                     WHERE c.oid = {oid} \\gexec"
+                ),
+                Reason::DataDamaged,
+                what,
+            )?;
+        } else {
+            read_rows(session, &database.name, &oid)?;
+        }
         checked();
     }
     Ok(())
+}
+
+/// Reads every row of the table `oid`, with its large values. A healthy row or
+/// value can be too large to be written out in one form and not in another, so
+/// a table is not read only when no form reads it: as a whole, or else column
+/// by column.
+fn read_rows(session: &mut Session, database: &[u8], oid: &str) -> Result<(), Failure> {
+    let Err(whole) = copy(session, database, oid, None) else {
+        return Ok(());
+    };
+    if ends_the_reading(&whole) {
+        return Err(whole);
+    }
+    // A generated column cannot be named. Its large values are in the TOAST
+    // table, which is read as well.
+    let columns = session.ask(
+        database,
+        &format!(
+            "SELECT attnum FROM pg_attribute WHERE attrelid = {oid} AND attnum > 0 \
+             AND NOT attisdropped AND attgenerated = '' ORDER BY attnum"
+        ),
+        Reason::DataDamaged,
+        "a table cannot be read",
+    )?;
+    if columns.is_empty() {
+        return Err(whole);
+    }
+    for column in columns.iter().filter_map(|row| row.first()) {
+        copy(session, database, oid, Some(column))?;
+    }
+    Ok(())
+}
+
+/// Whether reading in another form would say nothing more.
+fn ends_the_reading(failed: &Failure) -> bool {
+    matches!(failed.reason, Reason::TimedOut | Reason::EngineUnavailable)
+}
+
+/// `COPY` of the table `oid`, or of one column of it, to nowhere: in binary,
+/// which is no larger than what is stored for most types, and else as text,
+/// which every type has. The statement is made and run in the engine, so that
+/// no name comes here, and it does not ask the planner.
+fn copy(
+    session: &mut Session,
+    database: &[u8],
+    oid: &str,
+    column: Option<&String>,
+) -> Result<(), Failure> {
+    let (list, name, join) = match column {
+        Some(number) => (
+            " (%I)",
+            ", a.attname",
+            format!("JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = {number}"),
+        ),
+        None => ("", "", String::new()),
+    };
+    let mut read = |form: &str| {
+        session.ask(
+            database,
+            &format!(
+                "SELECT format('COPY %I.%I{list} TO ''/dev/null'' (FORMAT {form})', \
+                 n.nspname, c.relname{name}) FROM pg_class c \
+                 JOIN pg_namespace n ON n.oid = c.relnamespace {join} \
+                 WHERE c.oid = {oid} \\gexec"
+            ),
+            Reason::DataDamaged,
+            "a table cannot be read",
+        )
+    };
+    match read("binary") {
+        Err(failed) if !ends_the_reading(&failed) => read("text").map(drop),
+        read => read.map(drop),
+    }
 }
 
 #[cfg(test)]
@@ -475,7 +550,7 @@ mod tests {
 
     #[test]
     fn only_an_error_of_the_data_says_that_it_is_damaged() {
-        let found = |message: &str| failed_for(Reason::DataDamaged, error_code(message));
+        let found = |message: &str| failed_for(Reason::DataDamaged, message);
         for code in ["XX000", "XX001", "XX002", "22021", "58030"] {
             let message = format!("engine: psql:<stdin>:2: ERROR:  {code}");
             assert_eq!(found(&message), Reason::DataDamaged, "{code}");
@@ -489,8 +564,14 @@ mod tests {
             found("psql: error: connection to server failed: FATAL:  out of memory"),
             Reason::EngineUnavailable
         );
+        // A value too large to be written out, and a row.
         assert_eq!(
-            failed_for(Reason::WriteFailed, Some("58P01")),
+            found("ERROR:  XX000: invalid memory alloc request size 1200000003"),
+            Reason::Internal
+        );
+        assert_eq!(found("ERROR:  54000: out of memory"), Reason::Internal);
+        assert_eq!(
+            failed_for(Reason::WriteFailed, "ERROR:  58P01"),
             Reason::WriteFailed
         );
     }
