@@ -358,10 +358,9 @@ the agent's log has neither of the first two.
 ### Base backups
 
 The service asks for every base backup, in the desired state's `backups`: an `id`, the
-`kind` (`scheduled` or `on_demand`) and `give_up_at`. The agent has no schedule of its own,
-It takes at most 8, one after another in the order given, with WAL-G's
-`backup-push --full`, into a WAL-G prefix of the backup's own: `scheduled/{id}/` or
-`on-demand/{id}/`.
+`kind` (`scheduled` or `on_demand`) and `give_up_at`. The agent has no schedule of its own.
+It takes at most 8, one after another in the order given, with WAL-G's `backup-push --full`,
+into a WAL-G prefix of the backup's own: `scheduled/{id}/` or `on-demand/{id}/`.
 
 - **An id is taken once.** Before an attempt the agent reads the backup's `backup.json`. If
   it is there, the backup is complete and is only reported, so neither a repeat nor a restart
