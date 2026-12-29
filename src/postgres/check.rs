@@ -9,7 +9,7 @@
 //! engine's and no name of an object leaves this module.
 
 use super::client::{AGENT_DATABASE, Client, Readiness};
-use super::recovery::stop_restored;
+use super::recovery::{EngineOutput, stop_restored};
 use super::{PostgresEngine, mark};
 use crate::backup::Reason;
 use crate::engine::{Call, Deadline, Expected};
@@ -146,7 +146,7 @@ impl PostgresEngine {
         until: Option<&str>,
         deadline: &mut Deadline,
     ) -> Result<(), Failure> {
-        self.replay(until, QUIET, deadline, |_| Ok(()))
+        self.replay(until, QUIET, EngineOutput::Withheld, deadline, |_| Ok(()))
     }
 
     /// Steps 3 and 4 of a restore test.
@@ -157,8 +157,18 @@ impl PostgresEngine {
         deadline: &mut Deadline,
         checked: &mut dyn FnMut(),
     ) -> Result<(), Failure> {
-        // The source's configuration replaced, and a clean stop.
-        self.with_restored(deadline, |_| Ok(()))?;
+        // The source's configuration replaced, and a clean stop. What the
+        // write check of an earlier attempt left goes first.
+        self.with_restored(deadline, |session| {
+            let database = session.client.database().as_bytes();
+            session.ask(
+                database,
+                &format!("DROP TABLE IF EXISTS {WRITTEN}"),
+                Reason::EngineUnavailable,
+                "an earlier write check cannot be removed",
+            )?;
+            Ok(())
+        })?;
         log::step("restore-test-check");
         self.check_checksums(deadline)?;
         checked();
@@ -169,13 +179,13 @@ impl PostgresEngine {
             session.ask(
                 database,
                 &format!(
-                    "DROP TABLE IF EXISTS {WRITTEN};\n\
-                     CREATE TABLE {WRITTEN} (written integer);\n\
+                    "CREATE TABLE {WRITTEN} (written integer);\n\
                      INSERT INTO {WRITTEN} VALUES (1);"
                 ),
                 Reason::WriteFailed,
                 "no table can be written",
             )?;
+            log::step("restore-test-written");
             Ok(())
         })?;
         self.with_restored(deadline, |session| {
@@ -210,7 +220,7 @@ impl PostgresEngine {
         self.write_restored_configuration(quiet)
             .map_err(|e| unavailable(&e.to_string()))?;
         let (mut child, output) = self
-            .start_restored()
+            .start_restored(EngineOutput::Withheld)
             .map_err(|e| unavailable(&e.to_string()))?;
         let client = Client {
             options: SESSION,

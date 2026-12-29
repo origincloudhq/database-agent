@@ -54,6 +54,15 @@ struct Marker {
     id: String,
 }
 
+/// Where the output of an engine on restored data goes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum EngineOutput {
+    /// To the agent's log: the data is the new database's.
+    PassedOn,
+    /// Nowhere: a test's, which can quote the data it restored.
+    Withheld,
+}
+
 /// The directory of the restore on the volume, beside the data directory.
 pub struct RestoreDir(PathBuf);
 
@@ -200,7 +209,8 @@ impl PostgresEngine {
         target: &RestoreTarget,
         deadline: &mut Deadline,
     ) -> std::result::Result<(), Failure> {
-        self.replay(target.until.as_deref(), &[], deadline, |engine| {
+        let output = EngineOutput::PassedOn;
+        self.replay(target.until.as_deref(), &[], output, deadline, |engine| {
             engine.make_own(target.admin.as_deref()).map_err(internal)?;
             log::step("restore-own");
             Ok(())
@@ -214,6 +224,7 @@ impl PostgresEngine {
         &mut self,
         until: Option<&str>,
         quiet: &[(&str, &str)],
+        engine_output: EngineOutput,
         deadline: &mut Deadline,
         at_end: impl FnOnce(&Self) -> std::result::Result<(), Failure>,
     ) -> std::result::Result<(), Failure> {
@@ -247,7 +258,7 @@ impl PostgresEngine {
             files::write_atomic(&dir.recovering(), "").map_err(internal)?;
         }
         log::step("restore-recover");
-        let (mut child, output) = self.start_restored().map_err(internal)?;
+        let (mut child, output) = self.start_restored(engine_output).map_err(internal)?;
         let recovered = self
             .await_recovery(&mut child, &output, until, deadline)
             .and_then(|()| {
@@ -272,6 +283,14 @@ impl PostgresEngine {
     pub(super) fn write_restored_configuration(&self, further: Vec<(&str, String)>) -> Result<()> {
         let data = self.restore_dir().data();
         let socket = self.recovery_socket_dir();
+        // The lock of a socket that was killed with its engine names a process
+        // id that another may have by now.
+        match fs::remove_dir_all(&socket) {
+            Err(e) if e.kind() != ErrorKind::NotFound => {
+                return Err(Error::io(format!("remove {}", socket.display()))(e));
+            }
+            _ => {}
+        }
         fs::create_dir_all(&socket)
             .and_then(|()| fs::set_permissions(&socket, fs::Permissions::from_mode(0o700)))
             .map_err(Error::io(format!("create {}", socket.display())))?;
@@ -335,12 +354,15 @@ impl PostgresEngine {
         Ok(found)
     }
 
-    pub(super) fn start_restored(&self) -> Result<(Child, Output)> {
+    pub(super) fn start_restored(&self, output: EngineOutput) -> Result<(Child, Output)> {
         let mut cmd = self.client().command("postgres");
         cmd.arg("-D")
             .arg(self.restore_dir().data())
             .stdin(Stdio::null())
             .stderr(Stdio::piped());
+        if output == EngineOutput::Withheld {
+            cmd.stdout(Stdio::null());
+        }
         // The restore command is the agent's, and reads the same settings.
         cmd.envs(self.settings.environment());
         backup::resume(&self.settings.run_dir)?;
@@ -349,7 +371,11 @@ impl PostgresEngine {
             .stderr
             .take()
             .ok_or_else(|| Error::Engine("the engine has no log".into()))?;
-        Ok((child, Output::forward(log, self.failed_logins.clone())))
+        let read = match output {
+            EngineOutput::PassedOn => Output::forward,
+            EngineOutput::Withheld => Output::withhold,
+        };
+        Ok((child, read(log, self.failed_logins.clone())))
     }
 
     /// Returns once the recovery has ended: without hot standby the engine takes

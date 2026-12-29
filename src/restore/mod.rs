@@ -8,7 +8,7 @@
 mod run;
 mod segment;
 
-pub use run::{Asked, Context, run};
+pub use run::{Asked, Context, Reached, run};
 pub(crate) use run::{
     Watch, at_the_end, fetch_unless_kept, internal, is_final, replaying, size_of, understood,
 };
@@ -111,7 +111,8 @@ impl Asked for Restore {
         self.state().desired.clone()
     }
 
-    fn progressed(&self, id: &str) {
+    // A restore says when it got on, however far it had come before.
+    fn progressed(&self, id: &str, _reached: Reached) {
         let mut state = self.state();
         let progress = state.progress_of(id);
         progress.progress_at = Some(SystemTime::now());

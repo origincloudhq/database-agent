@@ -7,6 +7,7 @@
 //!
 //! ```text
 //! <data root>/restore-test.json           whose volume this is
+//! <data root>/restore-test-progress.json  how far it has come
 //! <data root>/restore-test-verdict.json   the verdict, which is final
 //! <data root>/<major>/restore/            the restored data, never a database's
 //! ```
@@ -19,14 +20,15 @@ use crate::backup::Reason;
 use crate::engine::RunState;
 use crate::error::Result;
 use crate::files;
-use crate::restore::{Asked, DesiredRestore};
+use crate::log;
+use crate::restore::{Asked, DesiredRestore, Reached};
 use crate::time;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -92,6 +94,18 @@ struct Note {
 
 const NOTE: &str = "restore-test.json";
 const VERDICT: &str = "restore-test-verdict.json";
+const PROGRESS: &str = "restore-test-progress.json";
+
+/// The furthest any attempt has got, and when: what an attempt after it repeats
+/// is no progress.
+#[derive(Serialize, Deserialize)]
+struct Progress {
+    reached: Reached,
+    at: String,
+}
+
+/// Progress is written down at most this often: getting on can be every table.
+const KEPT_EVERY: Duration = Duration::from_secs(1);
 
 /// What a database leaves on a volume beside the directories of its versions.
 const OF_A_DATABASE: &[&str] = &[
@@ -109,6 +123,9 @@ struct State {
     desired: Option<DesiredRestore>,
     /// Of the test that was last worked on.
     current: Option<TestReport>,
+    /// As it is written down.
+    reached: Option<Reached>,
+    kept: Option<Instant>,
 }
 
 pub struct RestoreTest {
@@ -199,6 +216,19 @@ impl RestoreTest {
         Ok(Some(note))
     }
 
+    /// The test of `note` is gone on with, from what the volume says of it.
+    fn take_up(&self, note: &Note) {
+        let progress: Option<Progress> = self.read(PROGRESS);
+        let mut report = TestReport::new(&note.id);
+        report.started_at = Some(note.started_at.clone());
+        report.recovered_at = note.recovered_at.clone();
+        report.progress_at = progress.as_ref().map(|p| p.at.clone());
+        let mut state = self.state();
+        state.current = Some(report);
+        state.reached = progress.map(|p| p.reached);
+        state.kept = None;
+    }
+
     fn set(&self, report: TestReport) {
         self.state().current = Some(report);
     }
@@ -217,11 +247,29 @@ impl Asked for RestoreTest {
         self.state().desired.clone()
     }
 
-    fn progressed(&self, id: &str) {
-        self.change(id, |report| {
-            report.progress_at = Some(now());
+    fn progressed(&self, id: &str, reached: Reached) {
+        {
+            let state = self.state();
+            if state.current.as_ref().is_none_or(|c| c.id != id)
+                || state.reached.as_ref() >= Some(&reached)
+                || state.kept.is_some_and(|at| at.elapsed() < KEPT_EVERY)
+            {
+                return;
+            }
+        }
+        // Written before it is said, and outside the lock that a report takes.
+        let progress = Progress { reached, at: now() };
+        if let Err(e) = self.write(PROGRESS, &progress) {
+            log::info(&format!("how far the restore test is cannot be kept: {e}"));
+            return;
+        }
+        let mut state = self.state();
+        state.reached = Some(progress.reached);
+        state.kept = Some(Instant::now());
+        if let Some(report) = state.current.as_mut().filter(|c| c.id == id) {
+            report.progress_at = Some(progress.at);
             report.reason = None;
-        });
+        }
     }
 
     fn set_reason(&self, id: &str, reason: Reason) {
@@ -304,6 +352,36 @@ mod tests {
             assert_eq!(test.claim("a").unwrap(), None, "{database}");
             assert!(!test.holds_the_volume());
         }
+    }
+
+    #[test]
+    fn what_an_earlier_attempt_had_done_is_no_progress() {
+        let dir = volume("progress");
+        let said = |test: &RestoreTest| test.report().unwrap().progress_at;
+        let taken_up = || {
+            let test = RestoreTest::new(&dir);
+            test.desire(Some(&wanted("a")));
+            let note = test.claim("a").unwrap().unwrap();
+            test.take_up(&note);
+            test
+        };
+        let segment = |n: u32| Reached::Replayed(format!("{n:024X}"));
+        let test = taken_up();
+        assert_eq!(said(&test), None);
+        test.progressed("a", segment(2));
+        let first = said(&test);
+        assert!(first.is_some());
+
+        // The next agent: its attempt fetches and replays what was had.
+        let test = taken_up();
+        assert_eq!(said(&test), first);
+        for repeated in [Reached::Fetched(u64::MAX), segment(1), segment(2)] {
+            test.set_reason("a", Reason::Internal);
+            test.progressed("a", repeated);
+            assert_eq!(test.report().unwrap().reason, Some(Reason::Internal));
+        }
+        test.progressed("a", Reached::Checked(1));
+        assert_eq!(test.report().unwrap().reason, None);
     }
 
     #[test]
