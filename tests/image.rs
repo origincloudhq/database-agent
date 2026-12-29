@@ -5,6 +5,7 @@ mod common;
 
 use common::*;
 use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
 
 fn allowlist() -> BTreeSet<String> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("images/extensions.allowlist");
@@ -877,6 +878,118 @@ fn a_required_extension_with_members_of_others_is_refused() {
         "\\c appdb\n ALTER EXTENSION postgis DROP FUNCTION public.theirs()",
     );
     admin(&c, "CREATE EXTENSION postgis_sfcgal");
+}
+
+/// Makes the control file of `name`, which has no `requires` of its own, require
+/// `requires`.
+fn require(c: &Container, name: &str, requires: &str) {
+    let control = format!("/usr/share/postgresql/{}/extension/{name}.control", major());
+    let out = docker(&[
+        "exec",
+        "-u",
+        "root",
+        &c.name,
+        "sh",
+        "-c",
+        &format!("echo \"requires = '{requires}'\" >> {control}"),
+    ]);
+    assert!(out.ok, "{}", out.stderr);
+}
+
+/// Waits until the superuser's `query` answers `t`.
+fn wait_until(c: &Container, query: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while superuser(c, query) != "t" {
+        assert!(Instant::now() < deadline, "never true: {query}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// `hstore` requires `btree_gin`, and `citext` requires both: locking the named
+/// extension first, their updates take `hstore` and `btree_gin` in opposite
+/// orders. (Names for which an unsorted `DISTINCT` happens to put `btree_gin`
+/// first: with `hstore` first, the two orders would agree.)
+#[test]
+#[ignore = "needs Docker and the built image"]
+fn elevated_statements_lock_their_extensions_in_one_order() {
+    let c = with_database();
+    require(&c, "hstore", "btree_gin");
+    require(&c, "citext", "btree_gin, hstore");
+    admin(
+        &c,
+        "CREATE EXTENSION btree_gin; CREATE EXTENSION hstore; CREATE EXTENSION citext",
+    );
+    let waiting = |count: usize| {
+        format!("SELECT count(*) = {count} FROM pg_locks WHERE locktype = 'object' AND NOT granted")
+    };
+    let update = |name: &str| {
+        c.sql_as(
+            "admin",
+            PASSWORD_A,
+            "appdb",
+            &format!("ALTER EXTENSION {name} UPDATE"),
+        )
+    };
+
+    std::thread::scope(|scope| {
+        // Holds btree_gin until both wait, so that each has what it took before.
+        let holder = scope.spawn(|| {
+            superuser(
+                &c,
+                "\\c appdb\n BEGIN; COMMENT ON EXTENSION btree_gin IS 'held'; \
+                 DO $$ BEGIN \
+                   WHILE (SELECT count(*) FROM pg_locks \
+                          WHERE locktype = 'object' AND NOT granted) < 2 LOOP \
+                     PERFORM pg_sleep(0.05); \
+                   END LOOP; \
+                 END $$; \
+                 COMMIT;",
+            )
+        });
+        wait_until(
+            &c,
+            "SELECT count(*) > 0 FROM pg_locks l JOIN pg_database d ON d.oid = l.database \
+             WHERE d.datname = 'appdb' AND l.locktype = 'object' \
+             AND l.classid = 'pg_extension'::regclass AND l.granted",
+        );
+        let citext = scope.spawn(|| update("citext"));
+        wait_until(&c, &waiting(1));
+        let hstore = scope.spawn(|| update("hstore"));
+        for statement in [citext, hstore] {
+            let out = statement.join().unwrap();
+            assert!(out.ok, "{}", out.stderr);
+        }
+        holder.join().unwrap();
+    });
+}
+
+/// A required extension that is not installed is locked too: none comes to be
+/// while the statement runs.
+#[test]
+#[ignore = "needs Docker and the built image"]
+fn a_required_extension_that_is_not_installed_is_locked() {
+    let c = with_database();
+    require(&c, "citext", "hstore");
+    superuser(
+        &c,
+        "\\c appdb\n CREATE EXTENSION hstore SCHEMA extensions; \
+         CREATE EXTENSION citext SCHEMA extensions; \
+         DELETE FROM pg_depend WHERE classid = 'pg_extension'::regclass \
+           AND refclassid = 'pg_extension'::regclass; \
+         DROP EXTENSION hstore",
+    );
+    // What creating one writes to, and no other catalog that is locked.
+    let write = meanwhile(
+        "postgres",
+        "SET lock_timeout = '1s'; BEGIN; \
+         LOCK TABLE pg_catalog.pg_extension IN ROW EXCLUSIVE MODE; ROLLBACK",
+    );
+    let out = admin_session(
+        &c,
+        &format!("BEGIN; ALTER EXTENSION citext UPDATE;\n{write}\nROLLBACK;"),
+    );
+    assert!(out.ok, "{}", out.stderr);
+    assert!(out.stderr.contains("lock timeout"), "{}", out.stderr);
 }
 
 #[test]
