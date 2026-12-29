@@ -5,6 +5,7 @@ use crate::config::ParamValue;
 use crate::engine::{Parameters, RunState};
 use crate::measure::Measurements;
 use crate::restore::{DesiredRestore, RestoreReport};
+use crate::restore_test::TestReport;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -25,6 +26,11 @@ pub struct DesiredState {
     pub backups: Vec<DesiredBackup>,
     /// What a new database's data is restored from.
     pub restore: Option<DesiredRestore>,
+    /// A backup to restore only to check it. With it the instance is no
+    /// database's: `admin`, `backup_location`, `backups` and `restore` are not
+    /// used.
+    #[serde(default)]
+    pub restore_test: Option<DesiredRestore>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -66,6 +72,7 @@ impl std::fmt::Debug for DesiredState {
             .field("backup_location", &self.backup_location)
             .field("backups", &self.backups)
             .field("restore", &self.restore)
+            .field("restore_test", &self.restore_test)
             .finish()
     }
 }
@@ -119,6 +126,10 @@ pub struct Report {
     /// The restore the desired state asks for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub restore: Option<RestoreReport>,
+    /// The restore test the desired state asks for. With it the report has
+    /// `state`, `health` and nothing else.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restore_test: Option<TestReport>,
     /// What the agent measured, in the contract's names and integers.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub measurements: Option<Measurements>,
@@ -157,6 +168,7 @@ impl Report {
             archive: None,
             backups: None,
             restore: None,
+            restore_test: None,
             measurements: None,
         }
     }

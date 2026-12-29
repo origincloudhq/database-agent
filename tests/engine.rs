@@ -835,14 +835,15 @@ fn the_database_service_drives_the_engine_and_hears_how_it_is() {
         &stub.agent_args(),
     );
 
-    stub.certify_by(0, &Authority::default());
-
-    // The first start waits: no cluster is made while the service says nothing.
+    // The first start waits: no cluster is made while the service says nothing,
+    // and no certificate is asked for: it may want a restore test.
     stub.wait_report(0, &[r#""state":"stopped""#, r#""health":"unavailable""#]);
     assert_eq!(c.runs(), 0, "{}", c.logs());
     assert!(!c.logs().contains("step=initdb"), "{}", c.logs());
+    assert!(stub.signing_requests().is_empty());
 
     stub.desire(&desired(150, VALUE, ""));
+    stub.certify_by(0, &Authority::default());
     c.wait_runs(1);
     let show = |what: &str| {
         c.superuser_sql(&format!("SHOW {what}"))
@@ -2460,6 +2461,11 @@ impl Source {
     /// A database with the rows `one` before its backups and `two` and `three`
     /// after them, stopped, with all its log archived.
     fn make() -> Source {
+        Source::make_with(|_| {})
+    }
+
+    /// As `make`, with what `setup` puts in before the backups.
+    fn make_with(setup: impl FnOnce(&Container)) -> Source {
         let db = Reporting::start();
         let c = &db.c;
         db.next();
@@ -2481,6 +2487,7 @@ impl Source {
             c.superuser_sql("CREATE TABLE t (v text); INSERT INTO t VALUES ('one')")
                 .ok
         );
+        setup(c);
         db.stub.desire(&format!(
             r#"{{"engine":"postgresql","engine_version":"{}","parameters":{{"max_connections":300,"max_locks_per_transaction":256}},"backup_location":{{"endpoint":"{STORAGE}","region":"r1","bucket":"{BUCKET}"}},"backups":{}}}"#,
             major(),
@@ -2951,4 +2958,498 @@ fn a_restore_that_cannot_be_made_fails_and_nothing_takes_its_place() {
     assert_eq!(failed["reason"], "data_missing");
     assert!(!source.has_data());
     source.db.assert_says_no_secret();
+}
+
+const TEST: &str = "b3f1c6a4-58d2-4e07-9a1b-6c0e7d2f4938";
+
+impl Source {
+    /// A new instance that is to test what is `wanted`. Returns how many
+    /// reports and certificate requests there were before it.
+    fn test(&mut self, wanted: &Wanted, env: &[(&str, &str)]) -> (usize, usize) {
+        let until = wanted
+            .until
+            .map_or_else(String::new, |u| format!(r#","until":"{u}""#));
+        // All that a test is not to use beside what it is to.
+        self.db.stub.desire(&format!(
+            r#"{{"engine":"postgresql","engine_version":"{major}","parameters":{{"max_connections":50}},"admin":{{"user":"admin","password_version":"2","password_verifier":"{HASH_B}"}},"backup_location":{{"endpoint":"{STORAGE}","region":"r1","bucket":"{target}"}},"backups":{backups},"restore_test":{{"id":"{TEST}","from":{{"endpoint":"{STORAGE}","region":"r1","bucket":"{from}"}},"backup":{{"id":"{backup}","kind":"{kind}"}},"give_up_at":"{give_up_at}"{until}}}}}"#,
+            major = major(),
+            target = self.target,
+            backups = asked(&[("never-1", "on_demand", NO_END)]),
+            from = wanted.from,
+            backup = wanted.backup.0,
+            kind = wanted.backup.1,
+            give_up_at = wanted.give_up_at,
+        ));
+        let before = (
+            self.db.stub.reports().len(),
+            self.db.stub.signing_requests().len(),
+        );
+        self.db.c = Container::launch(
+            &Options {
+                config: &format!(
+                    r#"{{"admin":{{"password_hash":"{HASH_A}"}},"service":{{"endpoint":"https://stub:8443","metadata_endpoint":"http://stub:8080"}}}}"#
+                ),
+                env,
+            },
+            &self.db.stub.agent_args(),
+            None,
+        );
+        before
+    }
+
+    /// The `restore_test` of the verdict.
+    fn verdict(&self) -> Value {
+        let deadline = std::time::Instant::now() + Duration::from_secs(400);
+        loop {
+            let last = self.db.stub.reports().pop();
+            if let Some(test) = last
+                .map(|r| serde_json::from_str::<Value>(&r).unwrap()["restore_test"].clone())
+                .filter(|t| t["state"] == "passed" || t["state"] == "failed")
+            {
+                return test;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no verdict: {:?}\n{}",
+                self.db.stub.reports().pop(),
+                self.db.c.logs()
+            );
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
+    /// Every report of the test says of it what it may, and nothing else, and
+    /// the test used nothing it is not to use.
+    fn check_test_said_and_did_nothing_else(&self, before: (usize, usize), written: usize) {
+        let reports = self.db.stub.reports();
+        for report in &reports[before.0..] {
+            let value: Value = serde_json::from_str(report).unwrap();
+            let keys: Vec<&str> = value
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(keys, ["health", "restore_test", "state"], "{report}");
+            assert_eq!(value["health"], "unavailable", "{report}");
+            let done = ["passed", "failed"]
+                .iter()
+                .any(|s| value["restore_test"]["state"] == *s);
+            assert!(
+                value["state"] == "stopped" || (value["state"] == "starting" && !done),
+                "{report}"
+            );
+        }
+        assert_eq!(self.db.stub.signing_requests().len(), before.1);
+        assert_eq!(self.writes(), written, "the source was written to");
+        assert!(
+            !self
+                .db
+                .stub
+                .storage_requests()
+                .iter()
+                .any(|r| r.contains(&format!("/{}/", self.target)))
+        );
+        assert!(!self.has_data());
+        assert!(!self.listens());
+        let logs = self.db.c.logs();
+        assert!(!logs.contains("step=initdb"), "{logs}");
+        assert!(!logs.contains("the engine runs"), "{logs}");
+    }
+
+    fn resume(&self) {
+        assert!(docker(&["exec", &self.db.c.name, "touch", "/tmp/origin-agent-resume"]).ok);
+    }
+
+    /// Runs `script` as the engine's user, `$d` being the restored data.
+    fn tamper(&self, script: &str) {
+        let script = format!(
+            "set -e\nd=/var/lib/postgresql/{major}/restore/data\nbin=/usr/lib/postgresql/{major}/bin\n{script}",
+            major = major()
+        );
+        let out = docker_stdin(
+            &["exec", "-i", "-u", "postgres", &self.db.c.name, "sh"],
+            Some(&script),
+        );
+        assert!(out.ok, "{}", out.stderr);
+    }
+
+    /// Changes the `backup.json` of the daily backup, and returns what it was.
+    fn change_record(&self, change: &str) -> String {
+        let out = self.db.stub.python(
+            "import json, sys\n\
+             p = '/tmp/s3/' + sys.argv[1] + '/scheduled%2Fdaily-1%2Fbackup.json'\n\
+             r = json.load(open(p))\n\
+             print(json.dumps(r))\n\
+             exec(sys.argv[2])\n\
+             json.dump(r, open(p, 'w'))",
+            &[BUCKET, change],
+        );
+        assert!(out.ok, "{}", out.stderr);
+        out.stdout.trim().to_owned()
+    }
+}
+
+fn run(c: &Container, database: &str, sql: &str) {
+    // What the setup stores for the role is not to end the setup.
+    let out = c.superuser_sql(&format!(
+        "\\c {database}\nSET statement_timeout = 0;\n{sql}"
+    ));
+    assert!(out.ok, "{sql}: {}", out.stderr);
+}
+
+/// Functions of the data where the checks could call them: each one raises in
+/// an engine that archives nothing, as in a test.
+fn booby_trap(c: &Container) {
+    run(
+        c,
+        "trap",
+        "CREATE FUNCTION public.ran() RETURNS void LANGUAGE plpgsql AS $$
+         BEGIN
+           IF current_setting('archive_mode') = 'off' THEN RAISE 'code of the data ran'; END IF;
+         END $$;
+         -- Better matches than the ones in pg_catalog.
+         CREATE FUNCTION public.format(text, text) RETURNS text LANGUAGE plpgsql AS $$
+         BEGIN PERFORM public.ran(); RETURN pg_catalog.format($1, $2); END $$;
+         CREATE FUNCTION public.format(text, name, name) RETURNS text LANGUAGE plpgsql AS $$
+         BEGIN PERFORM public.ran(); RETURN pg_catalog.format($1, $2, $3); END $$;
+         CREATE FUNCTION public.pg_relation_filepath(oid) RETURNS text LANGUAGE plpgsql AS $$
+         BEGIN PERFORM public.ran(); RETURN pg_catalog.pg_relation_filepath($1::regclass); END $$;
+         -- Harmless while the indexes are made, which the planner then runs.
+         CREATE FUNCTION public.folded(int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS $$
+         BEGIN RETURN $1; END $$;
+         CREATE TABLE trapped AS SELECT 1 AS v;
+         CREATE MATERIALIZED VIEW trapped_view AS SELECT 1 AS v;
+         CREATE INDEX ON trapped ((v + public.folded(1)));
+         CREATE INDEX ON trapped (v) WHERE public.folded(1) = 1;
+         CREATE INDEX ON trapped_view ((v + public.folded(1)));
+         CREATE INDEX ON trapped_view (v) WHERE public.folded(1) = 1;
+         CREATE OR REPLACE FUNCTION public.folded(int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS $$
+         BEGIN PERFORM public.ran(); RETURN $1; END $$;",
+    );
+    // One that holds its table for itself, and makes the checks end it.
+    run(
+        c,
+        "trap",
+        "BEGIN; CREATE TABLE held (v int); PREPARE TRANSACTION 'held';",
+    );
+}
+
+/// What would run something of the data's in a test, or be taken for damage.
+fn awkward(c: &Container) {
+    alter_system(c, &["max_prepared_transactions = 10"]);
+    c.stop();
+    c.start();
+    c.wait_runs(3);
+    // Names may hold what separates the fields and rows of an answer.
+    run(c, "postgres", r#"CREATE DATABASE U&"odd\001E\001Fname""#);
+    for database in ["trap", "closed", "gone", "\"a=b c\""] {
+        run(c, "postgres", &format!("CREATE DATABASE {database}"));
+    }
+    run(
+        c,
+        r"'dbname=\'a=b c\''",
+        "CREATE TABLE \"od'd \"\"name\" (v text); INSERT INTO \"od'd \"\"name\" VALUES (repeat('x', 100000))",
+    );
+    run(c, "closed", "CREATE TABLE kept AS SELECT 1 AS v");
+    run(
+        c,
+        "trap",
+        "CREATE TABLE parted (v int) PARTITION BY RANGE (v);
+         CREATE TABLE part PARTITION OF parted FOR VALUES FROM (0) TO (10);
+         CREATE UNLOGGED TABLE unlogged (v serial);
+         CREATE MATERIALIZED VIEW empty AS SELECT 1 AS v WITH NO DATA;
+         CREATE VIEW seen AS SELECT 1 AS v;
+         CREATE FOREIGN DATA WRAPPER nothing;
+         CREATE SERVER nowhere FOREIGN DATA WRAPPER nothing;
+         CREATE FOREIGN TABLE away (v int) SERVER nowhere;
+         CREATE SUBSCRIPTION calls CONNECTION 'host=stub port=9999 dbname=x' PUBLICATION p WITH (connect = false);
+         ALTER SUBSCRIPTION calls ENABLE;",
+    );
+    run(
+        c,
+        "trap",
+        r#"CREATE TABLE U&"odd\001E\001Fname" (v int);
+           CREATE TABLE bare ();
+           INSERT INTO bare DEFAULT VALUES;"#,
+    );
+    booby_trap(c);
+    // Healthy, and too large to be written out in some forms: a value as text,
+    // and a row as a whole, with a type that has no binary form.
+    run(
+        c,
+        "trap",
+        "CREATE TABLE large (v bytea);
+         INSERT INTO large SELECT convert_to(repeat('x', 600000000), 'UTF8');
+         CREATE TABLE wide (a bytea, b bytea, c aclitem[]);
+         INSERT INTO wide SELECT v, v, '{postgres=r/postgres}' FROM large;",
+    );
+    // Lets no one in where the engine archives nothing, as in a test.
+    run(
+        c,
+        "trap",
+        "CREATE FUNCTION refuse() RETURNS event_trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           IF current_setting('archive_mode') = 'off' THEN RAISE 'the login trigger ran'; END IF;
+         END $$;
+         CREATE EVENT TRIGGER refuse ON login EXECUTE FUNCTION refuse();
+         ALTER EVENT TRIGGER refuse ENABLE ALWAYS;",
+    );
+    run(
+        c,
+        "postgres",
+        "ALTER ROLE postgres IN DATABASE trap SET statement_timeout = '1ms';
+         ALTER DATABASE trap SET statement_timeout = '1ms';
+         ALTER DATABASE origin_agent SET default_transaction_read_only = on;
+         ALTER DATABASE closed ALLOW_CONNECTIONS false;",
+    );
+    // As an interrupted DROP DATABASE leaves it, its files already gone.
+    let oid = c.superuser_sql(
+        "SET statement_timeout = 0; SELECT oid FROM pg_database WHERE datname = 'gone'",
+    );
+    run(
+        c,
+        "postgres",
+        "UPDATE pg_database SET datconnlimit = -2 WHERE datname = 'gone'",
+    );
+    let files = format!(
+        "/var/lib/postgresql/{}/data/base/{}",
+        major(),
+        oid.stdout.trim()
+    );
+    // Nothing of it is left to be written out.
+    run(c, "postgres", "CHECKPOINT");
+    assert!(docker(&["exec", &c.name, "rm", "-rf", &files]).ok);
+    // A temporary table of a session that stays open through the backups.
+    let psql = format!("/usr/lib/postgresql/{}/bin/psql", major());
+    assert!(
+        docker(&[
+            "exec",
+            "-d",
+            "-u",
+            "postgres",
+            &c.name,
+            &psql,
+            "-h",
+            "/run/postgresql",
+            "-d",
+            "postgres",
+            "-c",
+            "SET statement_timeout = 0",
+            "-c",
+            "CREATE TEMP TABLE passing AS SELECT 1 AS v",
+            "-c",
+            "SELECT pg_sleep(600)",
+        ])
+        .ok
+    );
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn a_restore_test_of_a_good_backup_passes_and_runs_nothing_of_it() {
+    let mut source = Source::make_with(awkward);
+    let written = source.writes();
+    let between = source.between.clone();
+
+    // To a point in time, stopped where the engine holds the recovered data.
+    let before = source.test(
+        &Wanted::of(DAILY, Some(&between)),
+        &[("ORIGIN_DB_AGENT_PAUSE_AT", "restore-recovered")],
+    );
+    source.db.c.wait_step("restore-recovered");
+    assert!(!source.listens());
+    let psql = format!("/usr/lib/postgresql/{}/bin/psql", major());
+    let running = docker(&[
+        "exec",
+        "-u",
+        "postgres",
+        &source.db.c.name,
+        &psql,
+        "-h",
+        "/run/postgresql/restore",
+        "-d",
+        "postgres",
+        "-Atc",
+        "SET statement_timeout = 0; SHOW autovacuum; SHOW listen_addresses; SHOW archive_mode; \
+         SELECT count(*) FROM pg_stat_activity WHERE backend_type LIKE 'autovacuum%' OR backend_type LIKE 'logical%'",
+    ]);
+    assert!(running.ok, "{}", running.stderr);
+    assert_eq!(running.stdout, "SET\noff\n\noff\n0\n");
+    source.resume();
+    let verdict = source.verdict();
+    assert_eq!(
+        verdict["state"],
+        "passed",
+        "{verdict}\n{}",
+        source.db.c.logs()
+    );
+    assert_eq!(verdict["id"], TEST);
+    for field in [
+        "started_at",
+        "progress_at",
+        "recovered_at",
+        "completed_at",
+        "data_until",
+    ] {
+        assert!(verdict[field].is_string(), "{field}: {verdict}");
+    }
+    assert!(verdict["data_until"].as_str().unwrap() <= between.as_str());
+    assert!(verdict["data_bytes"].as_u64().unwrap() > 1 << 20);
+    assert!(verdict.get("reason").is_none(), "{verdict}");
+    source.check_test_said_and_did_nothing_else(before, written);
+    let logs = source.db.c.logs();
+    for name in [
+        "od'd",
+        "a=b c",
+        "parted",
+        "trapped",
+        "the login trigger ran",
+        "code of the data ran",
+    ] {
+        assert!(!logs.contains(name), "{name}: {logs}");
+    }
+
+    // The same verdict after a restart, and no engine.
+    source.db.c.stop();
+    let skip = source.db.stub.reports().len();
+    let starts = source.db.c.logs().matches("step=restore-recover\n").count();
+    source.db.c.start();
+    let again = format!(r#""completed_at":{}"#, verdict["completed_at"]);
+    source
+        .db
+        .stub
+        .wait_report(skip, &[r#""state":"stopped""#, &again]);
+    assert_eq!(source.verdict(), verdict);
+    assert_eq!(
+        source.db.c.logs().matches("step=restore-recover\n").count(),
+        starts
+    );
+    assert!(source.db.c.stop() < Duration::from_secs(10));
+    assert_eq!(source.db.c.exit_code(), 0, "{}", source.db.c.logs());
+
+    // To the end of an on-demand backup.
+    let before = source.test(&Wanted::of(MINE, None), &[]);
+    let verdict = source.verdict();
+    assert_eq!(
+        verdict["state"],
+        "passed",
+        "{verdict}\n{}",
+        source.db.c.logs()
+    );
+    source.check_test_said_and_did_nothing_else(before, written);
+    source.db.c.stop();
+
+    // A backup from before the agent recorded the cluster and the mark.
+    source.change_record("del r['cluster'], r['mark']");
+    let before = source.test(&Wanted::of(DAILY, None), &[]);
+    let verdict = source.verdict();
+    assert_eq!(
+        verdict["state"],
+        "passed",
+        "{verdict}\n{}",
+        source.db.c.logs()
+    );
+    source.check_test_said_and_did_nothing_else(before, written);
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn a_restore_test_fails_for_what_is_wrong_with_the_backup() {
+    // A table of more than one segment file: one row to a page.
+    let mut source = Source::make_with(|c| {
+        run(
+            c,
+            "postgres",
+            "CREATE TABLE big (v text) WITH (fillfactor = 10);
+             ALTER TABLE big ALTER v SET STORAGE PLAIN;
+             INSERT INTO big SELECT repeat('x', 1000) FROM generate_series(1, 135000);",
+        );
+    });
+    let file = |table: &str| {
+        let out = source.db.c.superuser_sql(&format!(
+            "SET statement_timeout = 0; SELECT pg_relation_filepath('{table}')"
+        ));
+        assert!(out.ok, "{}", out.stderr);
+        out.stdout.trim().to_owned()
+    };
+    // The source is stopped: the paths are asked of it once more.
+    source.db.c.start();
+    source.db.c.wait_runs(3);
+    let (t, big) = (file("t"), file("big"));
+    source.db.c.stop();
+    let written = source.writes();
+
+    let later = soon(3600);
+    // What is done while the test is held at a step, and what it then says.
+    let segment = format!("rm \"$d/{big}.1\"");
+    let relation = format!("rm \"$d/{t}\"");
+    let page =
+        format!("printf damaged | dd of=\"$d/{big}\" bs=1 seek=4000 conv=notrunc status=none");
+    let empty = "rm -rf \"$d\"/*\n$bin/initdb -D \"$d\" -U postgres >/dev/null";
+    let cases: [(&str, &str, &str); 4] = [
+        ("restore-fetched", &segment, "files_missing"),
+        ("restore-test-check", &relation, "files_missing"),
+        ("restore-test-check", &page, "data_damaged"),
+        ("restore-test-check", empty, "wrong_data"),
+    ];
+    for (step, script, reason) in cases {
+        let before = source.test(
+            &Wanted::of(DAILY, None),
+            &[("ORIGIN_DB_AGENT_PAUSE_AT", step)],
+        );
+        source.db.c.wait_step(step);
+        source.tamper(script);
+        source.resume();
+        let verdict = source.verdict();
+        assert_eq!(verdict["state"], "failed", "{verdict}");
+        assert_eq!(
+            verdict["reason"],
+            reason,
+            "{script}\n{}",
+            source.db.c.logs()
+        );
+        assert!(verdict["completed_at"].is_string(), "{verdict}");
+        source.check_test_said_and_did_nothing_else(before, written);
+        source.db.c.stop();
+    }
+
+    // Another cluster's backup, one of another time, and a time the log does not reach.
+    for (change, until, reason) in [
+        ("r['cluster'] = '1'", None, "wrong_data"),
+        ("r['mark'] = '2098-01-01T00:00:00Z'", None, "wrong_data"),
+        ("", Some(later.as_str()), "target_unreachable"),
+    ] {
+        let kept = source.change_record(change);
+        let before = source.test(&Wanted::of(DAILY, until), &[]);
+        let verdict = source.verdict();
+        assert_eq!(
+            verdict["reason"],
+            reason,
+            "{change}\n{}",
+            source.db.c.logs()
+        );
+        source.check_test_said_and_did_nothing_else(before, written);
+        source.db.c.stop();
+        source.change_record(&format!("r = json.loads({kept:?})"));
+    }
+
+    // An engine that runs and takes no write: the agent's database takes no file.
+    // Not final at once: it is tried again until `give_up_at`.
+    let mut wanted = Wanted::of(DAILY, None);
+    wanted.give_up_at = soon(120);
+    let before = source.test(
+        &wanted,
+        &[("ORIGIN_DB_AGENT_PAUSE_AT", "restore-test-write")],
+    );
+    source.db.c.wait_step("restore-test-write");
+    let psql = "$bin/psql -h /run/postgresql/restore -d postgres -Atc";
+    source.tamper(&format!(
+        "oid=$({psql} \"SET statement_timeout = 0; SELECT oid FROM pg_database WHERE datname = 'origin_agent'\" | tail -1)\n\
+         chmod 500 \"$d/base/$oid\""
+    ));
+    source.resume();
+    let verdict = source.verdict();
+    assert_eq!(verdict["reason"], "write_failed", "{}", source.db.c.logs());
+    source.check_test_said_and_did_nothing_else(before, written);
 }

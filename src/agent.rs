@@ -8,6 +8,7 @@ mod admin;
 mod certificate;
 
 use crate::backup::{self, Archive, ArchiveReport, BackupReport, Backups};
+use crate::certificate::Certificate;
 use crate::config::Config;
 use crate::engine::{ApplyOutcome, Engine, Parameters, RunState};
 use crate::error::{Error, Result};
@@ -16,7 +17,8 @@ use crate::log;
 use crate::measure::{Measurements, Sampler};
 use crate::postgres::PostgresEngine;
 use crate::proc;
-use crate::restore::{self, Restore, RestoreReport};
+use crate::restore::{self, Asked, Restore, RestoreReport};
+use crate::restore_test::{self, RestoreTest, TestReport};
 use crate::scram::ScramVerifier;
 use crate::service::{self, Client, DesiredState, Details, Handle, Source, Timings};
 use crate::settings::Settings;
@@ -61,6 +63,15 @@ pub fn select_engine(
     }
 }
 
+/// What the desired state drives, besides the engine.
+#[derive(Clone)]
+struct Work {
+    archive: Arc<Archive>,
+    backups: Arc<Backups>,
+    restore: Arc<Restore>,
+    test: Arc<RestoreTest>,
+}
+
 /// Runs until the engine is stopped. Returns the exit code of the process.
 pub fn run(settings: &Settings, signals: &Signals) -> Result<i32> {
     let config = Config::load(&settings.config_path)?;
@@ -74,14 +85,18 @@ pub fn run(settings: &Settings, signals: &Signals) -> Result<i32> {
         engine.has_cluster(),
         engine.restored_by(),
     );
+    let work = Work {
+        archive,
+        backups,
+        restore,
+        test: RestoreTest::new(&settings.data_root),
+    };
     let mut service = Service::start(
         settings,
         &config,
         signals,
         engine.failed_logins(),
-        archive.clone(),
-        backups,
-        restore.clone(),
+        work.clone(),
     )?;
     if service.is_some() && !config.parameters.is_empty() {
         log::info("the parameters come from the database service: the file's are not read");
@@ -94,7 +109,7 @@ pub fn run(settings: &Settings, signals: &Signals) -> Result<i32> {
         admin,
         &mut engine,
         &mut service,
-        &archive,
+        &work,
     );
     if let Some(service) = &service {
         // The stop may have taken 28 of the container's 30 seconds.
@@ -110,8 +125,16 @@ fn run_engine(
     admin: Option<(String, ScramVerifier)>,
     engine: &mut PostgresEngine,
     service: &mut Option<Service>,
-    archive: &Arc<Archive>,
+    work: &Work,
 ) -> Result<i32> {
+    let (archive, test) = (&work.archive, work.test.as_ref());
+    // A database's certificate is asked for as early as it can be; a restore
+    // test asks for none, so a new volume waits to hear what it is for.
+    if engine.has_cluster()
+        && let Some(service) = service
+    {
+        service.start_certificate();
+    }
     // A new cluster is made as the service desires it. An existing one starts
     // without it: an outage of the service does not keep a database down.
     if let Some(service) = service
@@ -124,6 +147,14 @@ fn run_engine(
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    // A volume a test has used never gets a database.
+    if test.desired().is_some() || test.holds_the_volume() {
+        return run_test(settings, signals, config, engine, test);
+    }
+    if let Some(service) = service {
+        service.start_certificate();
     }
 
     if engine.has_cluster() {
@@ -147,7 +178,7 @@ fn run_engine(
             Some(service) => {
                 service.apply(engine);
                 // A certificate that is there already is served from the start on.
-                service.certificate.apply(engine, &service.handle);
+                service.apply_certificate(engine);
             }
             None => match engine.apply_parameters(&config.parameter_texts()) {
                 Ok(_) => {}
@@ -227,10 +258,14 @@ fn run_engine(
                 )),
             }
         }
+        if test.desired().is_some() {
+            engine.stop()?;
+            return run_test(settings, signals, config, engine, test);
+        }
         if let Some(service) = service {
             service.apply(engine);
             service.admin.apply(engine, &service.handle);
-            service.certificate.apply(engine, &service.handle);
+            service.apply_certificate(engine);
         }
         if !engine.is_child_alive()? {
             return Err(Error::Engine(
@@ -334,14 +369,40 @@ fn restore_new_database(
     let context = restore::Context {
         settings,
         config,
-        restore: &restore,
+        asked: restore.as_ref(),
         stopping: &stopping,
         poll: &mut || {
             service.take_location();
             reap_orphans();
         },
     };
-    restore::run(context, engine)
+    restore::run(context, &restore, engine)
+}
+
+/// The side of an instance that tests a restore: no database is made or started,
+/// no certificate asked for and no password set. Ends when the agent is asked
+/// to stop.
+fn run_test(
+    settings: &Settings,
+    signals: &Signals,
+    config: &Config,
+    engine: &mut PostgresEngine,
+    test: &RestoreTest,
+) -> Result<i32> {
+    let stopping = signals.stop_flag();
+    let context = restore::Context {
+        settings,
+        config,
+        asked: test,
+        stopping: &stopping,
+        poll: &mut || {
+            // The reporter takes in what is asked for as it reads it.
+            reap_orphans();
+        },
+    };
+    restore_test::run(context, test, engine)?;
+    log::info("asked to stop");
+    Ok(0)
 }
 
 fn finish(engine: &mut PostgresEngine) -> Result<i32> {
@@ -354,7 +415,10 @@ fn finish(engine: &mut PostgresEngine) -> Result<i32> {
 struct Service {
     handle: Handle,
     admin: AdminPassword,
-    certificate: ServedCertificate,
+    /// `None` until it is asked for.
+    certificate: Option<ServedCertificate>,
+    /// What the certificate is asked for with, until then.
+    certifier: Option<(Client, Option<Certificate>)>,
     /// Set when the engine can be measured.
     engine_ready: Arc<AtomicBool>,
     engine: String,
@@ -375,10 +439,14 @@ impl Service {
         config: &Config,
         signals: &Signals,
         failed_logins: Arc<AtomicU64>,
-        archive: Arc<Archive>,
-        backups: Arc<Backups>,
-        restore: Arc<Restore>,
+        work: Work,
     ) -> Result<Option<Self>> {
+        let Work {
+            archive,
+            backups,
+            restore,
+            test,
+        } = work;
         let Some(service) = &config.service else {
             return Ok(None);
         };
@@ -400,8 +468,10 @@ impl Service {
             archive: archive.clone(),
             backups: backups.clone(),
             restore: restore.clone(),
+            test,
+            major: settings.major.to_string(),
         };
-        let certificate = ServedCertificate::start(
+        let certifier = (
             Client::new(service, REQUEST_TIMEOUT)?,
             source.engine.stored_certificate(),
         );
@@ -417,7 +487,8 @@ impl Service {
         Ok(Some(Self {
             handle,
             admin,
-            certificate,
+            certificate: None,
+            certifier: Some(certifier),
             engine_ready,
             engine: settings.engine.clone(),
             major: settings.major.to_string(),
@@ -428,6 +499,19 @@ impl Service {
             refused: None,
             other_version: false,
         }))
+    }
+
+    /// Asks for the certificate from now on.
+    fn start_certificate(&mut self) {
+        if let Some((client, stored)) = self.certifier.take() {
+            self.certificate = Some(ServedCertificate::start(client, stored));
+        }
+    }
+
+    fn apply_certificate(&mut self, engine: &mut PostgresEngine) {
+        if let Some(certificate) = &mut self.certificate {
+            certificate.apply(engine, &self.handle);
+        }
     }
 
     /// What the engine did until now, while it was set up, is in no counter:
@@ -452,6 +536,7 @@ impl Service {
         let mut seen = self.seen;
         if let Some(desired) = self.handle.newer_than(&mut seen)
             && self.is_for_this_image(&desired)
+            && desired.restore_test.is_none()
         {
             self.archive.desire(desired.backup_location.as_ref());
             self.backups.desire(&desired.backups);
@@ -481,7 +566,7 @@ impl Service {
         let Some(desired) = self.handle.newer_than(&mut self.seen) else {
             return;
         };
-        if !self.is_for_this_image(&desired) {
+        if !self.is_for_this_image(&desired) || desired.restore_test.is_some() {
             return;
         }
         self.archive.desire(desired.backup_location.as_ref());
@@ -524,6 +609,8 @@ struct Observer {
     archive: Arc<Archive>,
     backups: Arc<Backups>,
     restore: Arc<Restore>,
+    test: Arc<RestoreTest>,
+    major: String,
 }
 
 impl Source for Observer {
@@ -543,6 +630,16 @@ impl Source for Observer {
         self.restore.is_not_made()
     }
 
+    fn restore_test(&mut self) -> Option<TestReport> {
+        self.test.report()
+    }
+
+    fn read(&mut self, desired: &DesiredState) {
+        if desired.engine_version == self.major {
+            self.test.desire(desired.restore_test.as_ref());
+        }
+    }
+
     fn request_measurements(&mut self) {
         self.sampler.request();
     }
@@ -552,8 +649,9 @@ impl Source for Observer {
     }
 
     fn state(&mut self) -> RunState {
-        self.restore
+        self.test
             .run_state()
+            .or_else(|| self.restore.run_state())
             .unwrap_or_else(|| self.engine.run_state().unwrap_or(RunState::Stopped))
     }
 

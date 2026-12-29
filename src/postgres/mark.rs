@@ -9,6 +9,13 @@ use crate::error::Result;
 /// One row at most.
 const TABLE: &str = "public.mark";
 
+/// The newest mark of the agent's database it is run in, in RFC 3339; no row
+/// without one, and also none in a cluster that has no table of the mark yet.
+pub(super) const NEWEST: &str = "SELECT to_regclass('public.mark') IS NOT NULL AS marked \\gset\n\
+     \\if :marked\n\
+     SELECT to_char(at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM public.mark;\n\
+     \\endif";
+
 impl PostgresEngine {
     /// Makes the table of the mark, in the agent's database.
     pub(super) fn ensure_mark_table(&self) -> Result<()> {
@@ -50,13 +57,7 @@ impl PostgresEngine {
         if client.database() != AGENT_DATABASE {
             return Ok(None);
         }
-        let rows = client.rows(
-            &format!(
-                "SELECT to_char(at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') \
-                 FROM {TABLE}"
-            ),
-            SQL_TIMEOUT,
-        )?;
+        let rows = client.rows(NEWEST, SQL_TIMEOUT)?;
         Ok(rows
             .into_iter()
             .next()

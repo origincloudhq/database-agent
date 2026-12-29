@@ -89,8 +89,14 @@ pub fn run(cmd: Command, stdin: Option<&[u8]>, timeout: Duration) -> Result<Outp
 /// which is asked again while it runs. `None` when it ran out. Either way no
 /// process the program started is left, and none is left when this one is
 /// killed.
-pub fn run_group(
+pub fn run_group(cmd: Command, deadline: &mut dyn FnMut() -> Instant) -> Result<Option<Output>> {
+    run_group_with_input(cmd, None, deadline)
+}
+
+/// As `run_group`, with `stdin` on the program's standard input.
+pub fn run_group_with_input(
     mut cmd: Command,
+    stdin: Option<&[u8]>,
     deadline: &mut dyn FnMut() -> Instant,
 ) -> Result<Option<Output>> {
     cmd.process_group(0);
@@ -104,7 +110,7 @@ pub fn run_group(
             Ok(())
         });
     }
-    wait(cmd, None, true, deadline)
+    wait(cmd, stdin, true, deadline)
 }
 
 /// Whether the child has ended; it is not reaped, so its group is still its own.

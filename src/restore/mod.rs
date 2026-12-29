@@ -8,7 +8,10 @@
 mod run;
 mod segment;
 
-pub use run::{Context, run};
+pub use run::{Asked, Context, run};
+pub(crate) use run::{
+    Watch, at_the_end, fetch_unless_kept, internal, is_final, replaying, size_of, understood,
+};
 pub use segment::restore_segment;
 
 use crate::backup::{Archive, Location, Reason};
@@ -42,12 +45,12 @@ pub struct SourceBackup {
 impl DesiredRestore {
     /// Whether `other` asks for the same data: `give_up_at` and where the
     /// source is reached may move.
-    fn is_same(&self, other: &Self) -> bool {
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
         self.id == other.id && self.backup == other.backup && self.until == other.until
     }
 
     /// Its time is up. One that cannot be read has passed.
-    fn is_over(&self) -> bool {
+    pub(crate) fn is_over(&self) -> bool {
         time::parse_utc(&self.give_up_at).is_none_or(|at| at <= SystemTime::now())
     }
 }
@@ -101,6 +104,23 @@ struct State {
     made_by: Option<String>,
     /// The engine has started on it since the agent did.
     started: bool,
+}
+
+impl Asked for Restore {
+    fn desired(&self) -> Option<DesiredRestore> {
+        self.state().desired.clone()
+    }
+
+    fn progressed(&self, id: &str) {
+        let mut state = self.state();
+        let progress = state.progress_of(id);
+        progress.progress_at = Some(SystemTime::now());
+        progress.reason = None;
+    }
+
+    fn set_reason(&self, id: &str, reason: Reason) {
+        self.state().progress_of(id).reason = Some(reason);
+    }
 }
 
 impl State {
@@ -171,10 +191,6 @@ impl Restore {
         self.state().admin.clone()
     }
 
-    pub fn desired(&self) -> Option<DesiredRestore> {
-        self.state().desired.clone()
-    }
-
     /// The engine has started on the data directory and takes writes.
     pub fn started(&self) {
         let mut state = self.state();
@@ -191,19 +207,6 @@ impl Restore {
 
     fn enter(&self, id: &str, entered: RestoreState) {
         self.state().progress_of(id).state = entered;
-    }
-
-    /// It got on: more of the base backup, or another segment of the log.
-    fn progressed(&self, id: &str) {
-        let mut state = self.state();
-        let progress = state.progress_of(id);
-        progress.progress_at = Some(SystemTime::now());
-        progress.reason = None;
-    }
-
-    /// Why the last attempt failed, while it goes on.
-    fn set_reason(&self, id: &str, reason: Reason) {
-        self.state().progress_of(id).reason = Some(reason);
     }
 
     fn reason(&self, id: &str) -> Option<Reason> {

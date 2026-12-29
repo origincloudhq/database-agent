@@ -9,9 +9,11 @@
 
 use crate::error::{Error, Result};
 use crate::proc;
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The database of the agent's own, where its sessions and the backup's are.
 pub const AGENT_DATABASE: &str = "origin_agent";
@@ -34,6 +36,8 @@ pub struct Client {
     pub home: PathBuf,
     /// The cluster's data directory.
     pub data_dir: PathBuf,
+    /// Settings of its sessions beside the agent's usual ones, each `-c a=b`.
+    pub options: &'static str,
 }
 
 impl Client {
@@ -90,6 +94,37 @@ impl Client {
         secret: bool,
         timeout: Duration,
     ) -> Result<String> {
+        let out = proc::run(self.psql(database), Some(sql.as_bytes()), timeout)?;
+        answer(out, secret)
+    }
+
+    /// As `exec_in`, in a database whose name is anyone's choice and until the
+    /// time `deadline` gives, which is asked again while it runs. `None` when
+    /// it ran out. The rows are split into fields, so no value asked for may
+    /// hold a name as it is.
+    pub fn rows_until(
+        &self,
+        database: &[u8],
+        sql: &str,
+        deadline: &mut dyn FnMut() -> Instant,
+    ) -> Result<Option<Vec<Vec<String>>>> {
+        // As a connection string: `psql` would take a name with `=` for one.
+        let mut connection = b"dbname='".to_vec();
+        for &byte in database {
+            if matches!(byte, b'\\' | b'\'') {
+                connection.push(b'\\');
+            }
+            connection.push(byte);
+        }
+        connection.push(b'\'');
+        let psql = self.psql(OsStr::from_bytes(&connection));
+        proc::run_group_with_input(psql, Some(sql.as_bytes()), deadline)?
+            .map(|out| answer(out, false).map(|text| split(&text)))
+            .transpose()
+    }
+
+    /// `psql` with the agent's settings, reading its SQL from its standard input.
+    fn psql(&self, database: impl AsRef<OsStr>) -> Command {
         let mut cmd = self.command("psql");
         cmd.args([
             "-X",
@@ -104,7 +139,8 @@ impl Client {
         .args(["-F", &FIELD.to_string(), "-R", &RECORD.to_string()])
         .arg("-h")
         .arg(&self.socket_dir)
-        .args(["-U", "postgres", "-d", database, "-f", "-"])
+        .args(["-U", "postgres", "-f", "-", "-d"])
+        .arg(database)
         .env("PGCONNECT_TIMEOUT", "5")
         .env(
             "PGOPTIONS",
@@ -134,22 +170,11 @@ impl Client {
                 "-c search_path=public",
                 "-c standard_conforming_strings=on",
                 "-c application_name=origin-database-agent",
+                self.options,
             ]
             .join(" "),
         );
-        let out = proc::run(cmd, Some(sql.as_bytes()), timeout)?;
-        if out.status.success() {
-            return Ok(out.stdout);
-        }
-        if secret {
-            return Err(Error::Engine("the engine refused the statement; its text is not logged because it holds a secret".into()));
-        }
-        let first = out
-            .stderr
-            .lines()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("psql failed without a message");
-        Err(Error::Engine(first.trim().to_owned()))
+        cmd
     }
 
     pub fn exec(&self, sql: &str, timeout: Duration) -> Result<String> {
@@ -158,16 +183,37 @@ impl Client {
 
     /// Runs a query and splits its rows into fields.
     pub fn rows(&self, sql: &str, timeout: Duration) -> Result<Vec<Vec<String>>> {
-        let out = self.exec(sql, timeout)?;
-        let out = out.trim_end_matches('\n');
-        if out.is_empty() {
-            return Ok(Vec::new());
-        }
-        Ok(out
-            .split(RECORD)
-            .map(|r| r.split(FIELD).map(str::to_owned).collect())
-            .collect())
+        self.exec(sql, timeout).map(|out| split(&out))
     }
+}
+
+/// What `psql` printed, or why it failed.
+fn answer(out: proc::Output, secret: bool) -> Result<String> {
+    if out.status.success() {
+        return Ok(out.stdout);
+    }
+    if secret {
+        return Err(Error::Engine(
+            "the engine refused the statement; its text is not logged because it holds a secret"
+                .into(),
+        ));
+    }
+    let first = out
+        .stderr
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("psql failed without a message");
+    Err(Error::Engine(first.trim().to_owned()))
+}
+
+fn split(out: &str) -> Vec<Vec<String>> {
+    let out = out.trim_end_matches('\n');
+    if out.is_empty() {
+        return Vec::new();
+    }
+    out.split(RECORD)
+        .map(|r| r.split(FIELD).map(str::to_owned).collect())
+        .collect()
 }
 
 /// `name` as an identifier of SQL.

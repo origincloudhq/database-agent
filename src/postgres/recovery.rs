@@ -30,7 +30,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 /// The file in a cluster that says which restore made it.
-const MARKER: &str = "origin-restore.json";
+pub const MARKER: &str = "origin-restore.json";
 /// How long the engine may take to stop after the recovery: its checkpoint
 /// writes what was replayed.
 const STOP_TIMEOUT: Duration = Duration::from_secs(600);
@@ -89,13 +89,18 @@ impl RestoreDir {
         self.0.join("reason")
     }
 
+    /// The `backup.json` of the backup that was fetched.
+    pub fn record(&self) -> PathBuf {
+        self.0.join("backup.json")
+    }
+
     /// The recovery has been begun.
-    fn recovering(&self) -> PathBuf {
+    pub fn recovering(&self) -> PathBuf {
         self.0.join("recovering")
     }
 
     /// The recovery has ended, at its target.
-    fn recovered(&self) -> PathBuf {
+    pub fn recovered(&self) -> PathBuf {
         self.0.join("recovered")
     }
 
@@ -176,11 +181,11 @@ impl PostgresEngine {
 
     /// The socket of the engine in recovery: not the one the agent and the
     /// reports ask at.
-    fn recovery_socket_dir(&self) -> PathBuf {
+    pub(super) fn recovery_socket_dir(&self) -> PathBuf {
         self.settings.run_dir.join("restore")
     }
 
-    fn recovery_client(&self) -> Client {
+    pub(super) fn recovery_client(&self) -> Client {
         Client {
             socket_dir: self.recovery_socket_dir(),
             data_dir: self.restore_dir().data(),
@@ -195,6 +200,23 @@ impl PostgresEngine {
         target: &RestoreTarget,
         deadline: &mut Deadline,
     ) -> std::result::Result<(), Failure> {
+        self.replay(target.until.as_deref(), &[], deadline, |engine| {
+            engine.make_own(target.admin.as_deref()).map_err(internal)?;
+            log::step("restore-own");
+            Ok(())
+        })?;
+        self.commit_restore(&target.id).map_err(internal)
+    }
+
+    /// Replays the log of the fetched backup to `until`, or to its end, in an
+    /// engine with `quiet` settings, does `at_end` in it and stops it cleanly.
+    pub(super) fn replay(
+        &mut self,
+        until: Option<&str>,
+        quiet: &[(&str, &str)],
+        deadline: &mut Deadline,
+        at_end: impl FnOnce(&Self) -> std::result::Result<(), Failure>,
+    ) -> std::result::Result<(), Failure> {
         let dir = self.restore_dir();
         let data = dir.data();
         let ended = dir.recovered().exists();
@@ -207,24 +229,33 @@ impl PostgresEngine {
                 "the recovery was cut short at its end: it begins again",
             ));
         }
-        self.write_recovery_configuration(target)
+        let mut settings: Vec<(&str, String)> = vec![
+            ("restore_command", restore_command()),
+            // There is always a target: the source's log goes on past it.
+            ("recovery_target_action", "promote".into()),
+            ("recovery_target_timeline", "latest".into()),
+            match until {
+                Some(until) => ("recovery_target_time", target_time(until)),
+                None => ("recovery_target", "immediate".into()),
+            },
+        ];
+        settings.extend(quiet.iter().map(|(name, value)| (*name, (*value).into())));
+        self.write_restored_configuration(settings)
             .map_err(internal)?;
         if !ended {
             fs::write(&signal, "").map_err(internal)?;
             files::write_atomic(&dir.recovering(), "").map_err(internal)?;
         }
         log::step("restore-recover");
-        let (mut child, output) = self.start_recovery().map_err(internal)?;
+        let (mut child, output) = self.start_restored().map_err(internal)?;
         let recovered = self
-            .await_recovery(&mut child, &output, target, deadline)
+            .await_recovery(&mut child, &output, until, deadline)
             .and_then(|()| {
                 files::write_atomic(&dir.recovered(), "").map_err(internal)?;
                 log::step("restore-recovered");
-                self.make_own(target.admin.as_deref()).map_err(internal)?;
-                log::step("restore-own");
-                Ok(())
+                at_end(self)
             });
-        let stopped = stop_recovery(&mut child, &self.interrupt);
+        let stopped = stop_restored(&mut child, &self.interrupt);
         output.drain();
         recovered?;
         if !stopped {
@@ -233,11 +264,12 @@ impl PostgresEngine {
                 "the engine did not stop cleanly after the recovery",
             ));
         }
-        self.commit_restore(&target.id).map_err(internal)
+        Ok(())
     }
 
-    /// The source's configuration, replaced whole.
-    fn write_recovery_configuration(&self, target: &RestoreTarget) -> Result<()> {
+    /// The source's configuration, replaced whole: a restored engine's own,
+    /// with `further` settings.
+    pub(super) fn write_restored_configuration(&self, further: Vec<(&str, String)>) -> Result<()> {
         let data = self.restore_dir().data();
         let socket = self.recovery_socket_dir();
         fs::create_dir_all(&socket)
@@ -254,10 +286,6 @@ impl PostgresEngine {
         remove_if_there(&data.join("standby.signal"))?;
         remove_if_there(&data.join("postmaster.pid"))?;
 
-        let restore_command = format!(
-            "\"{}\" restore-segment \"%f\" \"%p\"",
-            agent_program().replace('%', "%%")
-        );
         let mut settings: Vec<(&str, String)> = vec![
             ("listen_addresses", String::new()),
             (
@@ -273,15 +301,8 @@ impl PostgresEngine {
             ("lc_messages", "C".into()),
             ("log_min_error_statement", "panic".into()),
             ("log_error_verbosity", "terse".into()),
-            ("restore_command", restore_command),
-            // There is always a target: the source's log goes on past it.
-            ("recovery_target_action", "promote".into()),
-            ("recovery_target_timeline", "latest".into()),
         ];
-        match &target.until {
-            Some(until) => settings.push(("recovery_target_time", target_time(until))),
-            None => settings.push(("recovery_target", "immediate".into())),
-        }
+        settings.extend(further);
         settings.extend(
             defaults::derive(self.instance)
                 .into_iter()
@@ -314,7 +335,7 @@ impl PostgresEngine {
         Ok(found)
     }
 
-    fn start_recovery(&self) -> Result<(Child, Output)> {
+    pub(super) fn start_restored(&self) -> Result<(Child, Output)> {
         let mut cmd = self.client().command("postgres");
         cmd.arg("-D")
             .arg(self.restore_dir().data())
@@ -337,14 +358,14 @@ impl PostgresEngine {
         &self,
         child: &mut Child,
         output: &Output,
-        target: &RestoreTarget,
+        until: Option<&str>,
         deadline: &mut Deadline,
     ) -> std::result::Result<(), Failure> {
         let client = self.recovery_client();
         loop {
             if !matches!(child.try_wait(), Ok(None)) {
                 output.drain();
-                return Err(match (output.target_missed(), &target.until) {
+                return Err(match (output.target_missed(), until) {
                     (true, Some(_)) => Failure::new(
                         Reason::TargetUnreachable,
                         "the archived log does not reach until",
@@ -431,7 +452,7 @@ impl PostgresEngine {
 }
 
 /// A fast shutdown; `false` when it was not clean.
-fn stop_recovery(child: &mut Child, stopping: &AtomicBool) -> bool {
+pub(super) fn stop_restored(child: &mut Child, stopping: &AtomicBool) -> bool {
     match child.try_wait() {
         Ok(None) => {}
         _ => return false,
@@ -457,6 +478,13 @@ fn stop_recovery(child: &mut Child, stopping: &AtomicBool) -> bool {
         let _ = child.wait();
     }
     false
+}
+
+fn restore_command() -> String {
+    format!(
+        "\"{}\" restore-segment \"%f\" \"%p\"",
+        agent_program().replace('%', "%%")
+    )
 }
 
 /// The service's time, which is in UTC, as the engine reads it in its
