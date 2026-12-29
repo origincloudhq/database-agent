@@ -9,8 +9,8 @@
 
 use super::client::{Client, Readiness, quote_literal};
 use super::{
-    EXTENSIONS_ROLE, Output, PostgresEngine, SQL_TIMEOUT, agent_program, defaults, params,
-    validate_admin_user,
+    EXTENSIONS_ROLE, Output, PostgresEngine, SQL_TIMEOUT, agent_program, defaults, lockfile,
+    params, validate_admin_user,
 };
 use crate::backup::{self, Reason};
 use crate::engine::{Call, Deadline, RestoreTarget};
@@ -284,7 +284,8 @@ impl PostgresEngine {
             }
         }
         remove_if_there(&data.join("standby.signal"))?;
-        remove_if_there(&data.join("postmaster.pid"))?;
+        // The source's own, or what a recovery that was killed left.
+        lockfile::clear_stale(&data, &socket)?;
 
         let mut settings: Vec<(&str, String)> = vec![
             ("listen_addresses", String::new()),

@@ -16,6 +16,7 @@ mod backup_push;
 mod check;
 mod client;
 mod defaults;
+mod lockfile;
 mod logs;
 mod mark;
 mod output;
@@ -679,6 +680,7 @@ impl PostgresEngine {
             .stderr(Stdio::piped());
         // The archive command is the agent's, and reads the same settings.
         cmd.envs(self.settings.environment());
+        lockfile::clear_stale(&self.data_dir(), &self.settings.run_dir)?;
         backup::resume(&self.settings.run_dir)?;
         let mut child = cmd.spawn().map_err(Error::io("start postgres"))?;
         let failed = &self.failed_logins;
@@ -832,6 +834,8 @@ impl Engine for PostgresEngine {
                 )));
             }
             log::info("the cluster exists: it is not initialized again");
+            // Before `pg_ctl` is asked whether the engine runs: it believes them.
+            lockfile::clear_stale(&data, &self.settings.run_dir)?;
         } else if data.exists() {
             // Not ours to remove: a cluster is renamed into place, so this was not made by an interrupted initialization.
             return Err(Error::Engine(format!(

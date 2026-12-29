@@ -267,6 +267,62 @@ impl Container {
         container
     }
 
+    /// A new container on this stopped one's volume, whose agent starts after
+    /// `script` has run as root. The volume stays this one's.
+    pub fn start_after(&self, script: &str) -> Container {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let name = format!("odb-test-{}-{n}", std::process::id());
+        let mut args: Vec<String> = [
+            "run",
+            "-d",
+            "--name",
+            &name,
+            "--shm-size=64m",
+            "-v",
+            &self.volume.mount(),
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        args.extend([
+            "-v".into(),
+            format!(
+                "{}:/etc/origin/database-agent.json:ro",
+                self.config_file.display()
+            ),
+        ]);
+        if let Some(bin) = agent_bin() {
+            args.extend([
+                "-v".into(),
+                format!("{bin}:/agent/origin-database-agent:ro"),
+                "-e".into(),
+                "ORIGIN_DB_ENGINE=postgresql".into(),
+                "-e".into(),
+                format!("ORIGIN_DB_ENGINE_MAJOR={}", major()),
+            ]);
+        }
+        args.extend([
+            "--entrypoint".into(),
+            "sh".into(),
+            image(),
+            "-ec".into(),
+            format!("{script}\nexec {} run", agent_path()),
+        ]);
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = docker(&refs);
+        assert!(out.ok, "docker run failed: {}", out.stderr);
+        Container {
+            name,
+            volume: Volume {
+                spec: self.volume.spec.clone(),
+                host_dir: None,
+                owned: false,
+            },
+            config_file: self.config_file.clone(),
+            shares_volume: true,
+        }
+    }
+
     pub fn config_path(&self) -> &std::path::Path {
         &self.config_file
     }
