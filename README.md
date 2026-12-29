@@ -15,14 +15,14 @@ it runs next to customers' data: anyone can read what it does.
 
 ## Status
 
-The agent is built in parts. This is the first: the `Engine` interface, its PostgreSQL
+The agent is built in parts. Built are the `Engine` interface with its PostgreSQL
 implementation (`initialize`, `start`, `stop`, `apply_parameters`, `set_admin_hash`,
-`status`, `set_certificate`, `serves_certificate`, `measure`, `backup`, `restore`), continuous
-archiving of the log, the base backups the database service asks for, the restore of a
-new database, and the images for
-PostgreSQL 18 and 19. The other methods of the interface are
-declared and answer "not implemented yet". The agent's client of the database service is
-there too; without a service configured, a configuration file and a few commands drive it.
+`status`, `set_certificate`, `serves_certificate`, `measure`, `backup`, `restore`), the
+client of the database service, [backups and restore](#backups-and-restore), and the
+images for PostgreSQL 18 and 19. The other methods of the interface
+(`configure_replication`, `promote`, `rejoin`, `upgrade_major`) are declared and answer
+"not implemented yet". Without a service configured, a configuration file and a few
+commands drive the agent, and nothing is backed up.
 
 ## What the agent does
 
@@ -81,8 +81,8 @@ there too; without a service configured, a configuration file and a few commands
   Parameters are checked when they change. After a move to a smaller instance, one
   accepted before, such as a large `shared_buffers`, can keep the engine from starting
   until it is changed.
-- **Archives the log** to the backup location the database service names
-  ([continuous archiving](#continuous-archiving)).
+- **Backs the database up** to the location the database service names, and restores a
+  new one from another's ([backups and restore](#backups-and-restore)).
 - **Checks the backup location at the start.** With a `backup` in the configuration, and
   none from the service yet, it
   uploads one small object with WAL-G (`origin-database-agent/start-up-check`) before the
@@ -191,136 +191,11 @@ What the agent does with it:
   it, and is in no log, report or statistics view. Once the service's password has been
   set, the configuration file's is not set again, also at a start that cannot reach the
   service (`/var/lib/postgresql/admin-from-service` records it).
-- The desired `backup_location` is where the log is archived to
-  ([continuous archiving](#continuous-archiving)).
+- The desired `backup_location` is where the database is backed up to, `backups` are the
+  base backups to take, and `restore` is what a new database is filled from
+  ([backups and restore](#backups-and-restore)).
 - While the desired state has no `admin`, the administrator's password comes from the
   configuration file.
-
-### Continuous archiving
-
-The desired state's `backup_location` names the database's bucket: `endpoint` (`https`
-only), `region` and `bucket`. It holds no secret. [WAL-G](https://github.com/wal-g/wal-g)
-asks the metadata service for the instance's own credentials; the agent passes it none and
-writes none down. They need to read, write and list objects, and nothing else: the agent
-deletes no object.
-
-- **The location stays.** It is kept on the volume
-  (`/var/lib/postgresql/backup-location.json`), so archiving goes on after a restart, while
-  the service cannot be reached, and when a later answer leaves the field out. Nothing turns
-  it off. Another `bucket` is not used and is reported as `location_changed`; `endpoint` and
-  `region` may change. Once the service has named a location, the configuration file's
-  `backup` is not read.
-- **Without a restart.** `archive_mode` is always on, and the engine's `archive_command` is
-  the agent (`archive-segment`), which does nothing while there is no location.
-- **Every minute a segment is closed,** on an idle database too: the agent commits a small
-  transaction of its own, in no database of the customer's, and switches to the next
-  segment.
-- **Under `log/`** of the bucket, as WAL-G names it. A segment that is there with the same
-  content counts as archived; one with other content is never overwritten
-  (`log_conflict`).
-- **Failing storage never stops the engine** and holds up no commit and no report. One
-  segment has 60 seconds (`ORIGIN_DB_WALG_SEGMENT_TIMEOUT_SECS`), then WAL-G is ended with
-  everything it started. While the engine stops, pushes end in time for the stop. The engine
-  keeps what is not archived and tries again without end, so the log grows on the volume;
-  the agent never drops a segment to make room.
-- **A volume without a data directory** gets no new empty database while `log/` holds
-  something: the data is missing, not new. The agent starts no engine and reports
-  `data_missing`. While it cannot list `log/`, it waits. The check knows only what was
-  archived.
-
-The report has, once there is a location, `archive`:
-
-| Field | Is |
-| --- | --- |
-| `restorable_until` | The last full second before the newest of the agent's own transactions that is archived with every segment before it. Left out until there is one since the agent started |
-| `backlog_bytes` | The size of the closed segments that are not archived yet |
-| `backlog_since` | When the oldest of them was closed; left out without one |
-| `reason` | Why the last attempt failed: `storage_unreachable`, `storage_refused`, `log_conflict` or `internal`. `location_changed` and `data_missing` are reported as long as they hold, instead of any other |
-
-No report has the name of a bucket, a credential or text of WAL-G's or the engine's, and
-the agent's log has neither of the first two.
-
-### Base backups
-
-The service asks for every base backup, in the desired state's `backups`: an `id`, the
-`kind` (`scheduled` or `on_demand`) and `give_up_at`. The agent has no schedule of its own,
-decides nothing about how long one is kept and never deletes an object. It takes at most 8,
-one after another in the order given, with WAL-G's `backup-push --full`, into a WAL-G
-prefix of the backup's own: `scheduled/{id}/` or `on-demand/{id}/`.
-
-- **An id is taken once.** Before an attempt the agent reads the backup's `backup.json`. If
-  it is there, the backup is complete and is only reported, so neither a repeat nor a restart
-  takes it again, and nothing is remembered on the instance. An interrupted one is started
-  over under the same id; what the earlier attempt left there belongs to no backup.
-- **Before the attempt** a small object is written to `agent/`, so that a location that
-  cannot be reached is found in seconds.
-- **`complete` comes after every check**, in this order: WAL-G ended well; the backup is a
-  full one of this engine's cluster; every part is there and not empty (those WAL-G's list
-  of files names, the one with `pg_control`, and the sentinel); every segment of the log
-  from its start to its end is in `log/`; for `on_demand`, those segments and the
-  timeline's history file are copied into the backup's own prefix, so that it can be
-  restored from there alone. Last, `backup.json` is written and read back. That the engine
-  starts from the backup is not checked: only a restore shows it.
-- **A failed attempt is repeated**, after 1 second and then twice as long each time, at most
-  a minute, until `give_up_at`. Then the backup is `failed`, with the reason of the last
-  attempt, or `timed_out`. While another bucket is named (`location_changed`), or the data
-  is missing, every backup asked for is `failed` at once; so is one of an unknown `kind` or
-  with an `id` that is not 1 to 64 letters, digits and hyphens.
-- **One that is left out** of `backups` is no longer reported, and its attempt is ended.
-  A complete one is kept.
-- **Bounds.** A call for one object, a listing or a check has 20 seconds, one for a segment
-  of the log 60, and `backup-push` until `give_up_at`. A call ends with every process it
-  started, also when the engine or the agent stops, so no two attempts run at once. Storage
-  that hangs, refuses or is away holds up neither the database, the reports nor a stop.
-
-The reports' `backups` hold each id's `state` (`waiting`, `running`, `complete` or
-`failed`), its times, `size_bytes` and, as a code, the `reason`. A change of a state is
-reported at once, at most every two seconds.
-
-### Restore
-
-A desired state's `restore` fills a new database from another database's location, the
-*source*: `from` (as `backup_location`), the base `backup` to start from, which the service
-chooses, `until`, a point in time, and `give_up_at`. Without `until` the database is as it
-was when the backup ended. The agent only reads and lists the source.
-
-- **Only a new database is restored:** on a volume without a data directory, of a database
-  whose own `log/` is empty. A volume with a cluster is started as it is, whatever
-  `restore` says.
-- **The log comes from** the source's `log/`. An `on_demand` backup restored without
-  `until` takes it from the backup's own prefix and needs nothing else.
-- **The steps.** The agent checks `backup.json` (engine and major version, `until` not
-  before `restorable_from`, room on the volume), fetches the backup into
-  `<major>/restore/` beside the data directory, and recovers it there with an engine that
-  listens on a local socket of its own, takes no network connection and archives nothing.
-  It runs with the settings the source's control file records (`max_connections` and the
-  like), without which the log cannot be replayed; the new database's parameters apply
-  afterwards. Then the source's configuration is gone, the password of the administrator is
-  removed (the source's never opens the new database; the service's is set once the engine
-  runs), the engine is stopped, and `<major>/restore/data` is *renamed* to the data
-  directory. Other roles keep the passwords they had in the source.
-- **A stop or kill at any point is made good by the next start.** Before the rename there is
-  no data directory. A completely fetched backup is kept for the same `id`, `backup` and
-  `until`, and so is a recovery the engine can go on with; anything else is fetched again.
-- **A point in time that cannot be reached** (before the backup ended, after the end of the
-  log, or behind a gap) is `target_unreachable`, never another point. The engine can stop
-  at a time only when a later transaction is in the log, which the source commits every
-  minute.
-- **A storage outage is not the end of the log.** Only a file WAL-G says is not there ends
-  it (exit status 74). Any other failure is tried again until `give_up_at`.
-
-The report's `restore` has the `id`, the `state` (`fetching`, `recovering`, `complete` or
-`failed`), `progress_at` and, as a code, the `reason`. Until the engine runs, the report's
-`state` is `starting` and its `health` `unavailable`. `complete` is reported once the
-engine takes writes, and after every start for as long as the desired state has this
-`restore`. When the data directory was made by another restore, or by none, `restore` is
-left out and the database is `degraded`. A `failed` restore leaves the database `stopped`:
-no engine is started and no empty database made in its place. It stays `failed` for its
-`id`, also after a restart of the agent.
-
-A restore keeps the source's prepared transactions. If the new database's
-`max_prepared_transactions` is less than their number, the engine does not start until the
-parameter is raised.
 
 ### Measurements
 
@@ -415,6 +290,155 @@ The agent's TLS is [rustls](https://github.com/rustls/rustls) with
 reproducible. It needs an `x86_64` CPU with AES, AVX2, ADX and BMI2 (most since about
 2014); on another, an agent with a service configured does not start.
 
+## Backups and restore
+
+A database is backed up into a bucket of its own, which the database service names. Two
+things together are its backup: the engine's log, [archived
+continuously](#continuous-archiving), and the [base backups](#base-backups) the service
+asks for. From them a new database is [restored](#restore), as it was when a base backup
+ended or at a later point in time that the archived log reaches. The agent does both with
+[WAL-G](https://github.com/wal-g/wal-g).
+
+The service decides when a base backup is taken, how long anything is kept and when it is
+removed. The agent never deletes an object. It has WAL-G encrypt nothing: encryption at
+rest is the bucket's. Backups do not change the report's `health`: the service judges them
+by the report's `archive`, `backups` and `restore`.
+
+| Prefix of the bucket | Holds |
+| --- | --- |
+| `log/` | The continuous archive |
+| `scheduled/{id}/` | One base backup of the kind `scheduled` |
+| `on-demand/{id}/` | One base backup of the kind `on_demand`, and the log it needs to be restored alone |
+| `agent/` | What the agent writes to check the location before a base backup |
+
+### Continuous archiving
+
+The desired state's `backup_location` names the database's bucket: `endpoint` (`https`
+only), `region` and `bucket`. It holds no secret. [WAL-G](https://github.com/wal-g/wal-g)
+asks the metadata service for the instance's own credentials; the agent passes it none and
+writes none down. They need to read, write and list objects, and nothing else: the agent
+deletes no object.
+
+- **The location stays.** It is kept on the volume
+  (`/var/lib/postgresql/backup-location.json`), so archiving goes on after a restart, while
+  the service cannot be reached, and when a later answer leaves the field out. Nothing turns
+  it off. Another `bucket` is not used and is reported as `location_changed`; `endpoint` and
+  `region` may change. Once the service has named a location, the configuration file's
+  `backup` is not read.
+- **Without a restart.** `archive_mode` is always on, and the engine's `archive_command` is
+  the agent (`archive-segment`), which does nothing while there is no location.
+- **Every minute a segment is closed,** on an idle database too: the agent commits a small
+  transaction of its own, in no database of the customer's, and switches to the next
+  segment.
+- **Under `log/`** of the bucket, as WAL-G names it. A segment that is there with the same
+  content counts as archived; one with other content is never overwritten
+  (`log_conflict`).
+- **Failing storage never stops the engine** and holds up no commit and no report. One
+  segment has 60 seconds (`ORIGIN_DB_WALG_SEGMENT_TIMEOUT_SECS`), then WAL-G is ended with
+  everything it started. While the engine stops, pushes end in time for the stop. The engine
+  keeps what is not archived and tries again without end, so the log grows on the volume;
+  the agent never drops a segment to make room.
+- **A volume without a data directory** gets no new empty database while `log/` holds
+  something: the data is missing, not new. The agent starts no engine and reports
+  `data_missing`. While it cannot list `log/`, it waits. The check knows only what was
+  archived.
+
+The report has, once there is a location, `archive`:
+
+| Field | Is |
+| --- | --- |
+| `restorable_until` | The last full second before the newest of the agent's own transactions that is archived with every segment before it. Left out until there is one since the agent started |
+| `backlog_bytes` | The size of the closed segments that are not archived yet |
+| `backlog_since` | When the oldest of them was closed; left out without one |
+| `reason` | Why the last attempt failed: `storage_unreachable`, `storage_refused`, `log_conflict` or `internal`. `location_changed` and `data_missing` are reported as long as they hold, instead of any other |
+
+No report has the name of a bucket, a credential or text of WAL-G's or the engine's, and
+the agent's log has neither of the first two.
+
+### Base backups
+
+The service asks for every base backup, in the desired state's `backups`: an `id`, the
+`kind` (`scheduled` or `on_demand`) and `give_up_at`. The agent has no schedule of its own,
+It takes at most 8, one after another in the order given, with WAL-G's
+`backup-push --full`, into a WAL-G prefix of the backup's own: `scheduled/{id}/` or
+`on-demand/{id}/`.
+
+- **An id is taken once.** Before an attempt the agent reads the backup's `backup.json`. If
+  it is there, the backup is complete and is only reported, so neither a repeat nor a restart
+  takes it again, and nothing is remembered on the instance. An interrupted one is started
+  over under the same id; what the earlier attempt left there belongs to no backup.
+- **Before the attempt** a small object is written to `agent/`, so that a location that
+  cannot be reached is found in seconds.
+- **`complete` comes after every check**, in this order: WAL-G ended well; the backup is a
+  full one of this engine's cluster; every part is there and not empty (those WAL-G's list
+  of files names, the one with `pg_control`, and the sentinel); every segment of the log
+  from its start to its end is in `log/`; for `on_demand`, those segments and the
+  timeline's history file are copied into the backup's own prefix, so that it can be
+  restored from there alone. Last, `backup.json` is written and read back. That the engine
+  starts from the backup is not checked: only a restore shows it.
+- **A failed attempt is repeated**, after 1 second and then twice as long each time, at most
+  a minute, until `give_up_at`. Then the backup is `failed`, with the reason of the last
+  attempt, or `timed_out`. A backup that waits for its next attempt holds up those after
+  it. One whose `give_up_at` passes while another is being taken is reported `failed` only
+  when that attempt ends. While another bucket is named (`location_changed`), or the data
+  is missing, every backup asked for is `failed` at once; so is one of an unknown `kind` or
+  with an `id` that is not 1 to 64 letters, digits and hyphens.
+- **One that is left out** of `backups` is no longer reported, and its attempt is ended.
+  A complete one is kept.
+- **Bounds.** A call for one object, a listing or a check has 20 seconds, one for a segment
+  of the log 60, and `backup-push` until `give_up_at`. A call ends with every process it
+  started, also when the engine or the agent stops, so no two attempts run at once. Storage
+  that hangs, refuses or is away holds up neither the database, the reports nor a stop.
+
+The reports' `backups` hold each id's `state` (`waiting`, `running`, `complete` or
+`failed`), its times, `size_bytes` and, as a code, the `reason`. A change of a state is
+reported at once, at most every two seconds.
+
+### Restore
+
+A desired state's `restore` fills a new database from another database's location, the
+*source*: `from` (as `backup_location`), the base `backup` to start from, which the service
+chooses, `until`, a point in time, and `give_up_at`. Without `until` the database is as it
+was when the backup ended. The agent only reads and lists the source.
+
+- **Only a new database is restored:** on a volume without a data directory, of a database
+  whose own `log/` is empty. A volume with a cluster is started as it is, whatever
+  `restore` says.
+- **The log comes from** the source's `log/`. An `on_demand` backup restored without
+  `until` takes it from the backup's own prefix and needs nothing else.
+- **The steps.** The agent checks `backup.json` (engine and major version, `until` not
+  before `restorable_from`, room on the volume), fetches the backup into
+  `<major>/restore/` beside the data directory, and recovers it there with an engine that
+  listens on a local socket of its own, takes no network connection and archives nothing.
+  It runs with the settings the source's control file records (`max_connections` and the
+  like), without which the log cannot be replayed; the new database's parameters apply
+  afterwards. Then the source's configuration is gone, the password of the administrator is
+  removed (the source's never opens the new database; the service's is set once the engine
+  runs), the engine is stopped, and `<major>/restore/data` is *renamed* to the data
+  directory. Other roles keep the passwords they had in the source.
+- **A stop or kill at any point is made good by the next start.** Before the rename there is
+  no data directory. A completely fetched backup is kept for the same `id`, `backup` and
+  `until`, and so is a recovery the engine can go on with; anything else is fetched again.
+- **A point in time that cannot be reached** (before the backup ended, after the end of the
+  log, or behind a gap) is `target_unreachable`, never another point. The engine can stop
+  at a time only when a later transaction is in the log, which the source commits every
+  minute.
+- **A storage outage is not the end of the log.** Only a file WAL-G says is not there ends
+  it (exit status 74). Any other failure is tried again until `give_up_at`.
+
+The report's `restore` has the `id`, the `state` (`fetching`, `recovering`, `complete` or
+`failed`), `progress_at` and, as a code, the `reason`. Until the engine runs, the report's
+`state` is `starting` and its `health` `unavailable`. `complete` is reported once the
+engine takes writes, and after every start for as long as the desired state has this
+`restore`. When the data directory was made by another restore, or by none, `restore` is
+left out and the database is `degraded`. A `failed` restore leaves the database `stopped`:
+no engine is started and no empty database made in its place. It stays `failed` for its
+`id`, also after a restart of the agent.
+
+A restore keeps the source's prepared transactions. If the new database's
+`max_prepared_transactions` is less than their number, the engine does not start until the
+parameter is raised.
+
 ## What the agent can reach
 
 - **Files:** the volume at `/var/lib/postgresql` (the only place it writes data), the
@@ -468,7 +492,9 @@ Every field is optional:
 
 `instance` overrides what the agent detects (the cgroup's memory limit, the CPUs it may
 use). `backup.location` is an `s3://` URL or the absolute path of a directory;
-`environment` holds WAL-G's other settings. `parameters` is the customer's *whole* set, of names on
+`environment` holds WAL-G's other settings. The agent only checks at the start that this
+location takes an upload: the log and the base backups go to the database service's
+`backup_location` alone. `parameters` is the customer's *whole* set, of names on
 the allowlist. `apply-parameters` changes them until the next `run`, which takes the
 file's again.
 
@@ -617,7 +643,8 @@ The engine tests cover TLS (none without it, no CBC suite, the certificate, its 
 one the engine cannot load), the service's password, a kill at every step of the first initialization (and in the
 middle of `initdb` and of the start), a stop with an open idle connection (well within
 30 seconds, with no recovery at the next start), parameters (reload, restart, refusal),
-the admin's rights, and that no log line holds the password hash.
+the admin's rights, and that no log line holds the password hash. Archiving, base backups
+and restore run against a test S3 server that refuses deletes (`tests/fixtures/s3.py`).
 `ORIGIN_DB_AGENT_PAUSE_AT=<step>` is their hook: the agent waits at that step until it is
 killed, or until a test lets it go on. No image sets it. To try a changed agent without building the image again,
 set `ORIGIN_DB_TEST_AGENT_BIN` to the musl binary and `ORIGIN_DB_TEST_MAJOR` to the
