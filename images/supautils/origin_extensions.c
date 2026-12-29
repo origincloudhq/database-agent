@@ -16,20 +16,35 @@
  *    moved or updated with a member that is someone else's, or dropped with one
  *    as the superuser. This holds for every role: PostgreSQL itself runs a
  *    trusted extension's script as the superuser.
+ *
+ * Before an elevated statement is checked, what the checks look at is locked
+ * until its transaction ends (lock_extension, lock_object_catalogs), and it
+ * creates no extension but the one it names.
  */
 #include "origin_extensions.h"
 
 #include <access/htup_details.h>
 #include <access/xact.h>
 #include <catalog/namespace.h>
+#include <catalog/pg_class.h>
+#include <catalog/pg_collation.h>
+#include <catalog/pg_conversion.h>
 #include <catalog/pg_database.h>
 #include <catalog/pg_extension.h>
 #include <catalog/pg_namespace.h>
+#include <catalog/pg_opclass.h>
+#include <catalog/pg_operator.h>
+#include <catalog/pg_opfamily.h>
+#include <catalog/pg_proc.h>
+#include <catalog/pg_statistic_ext.h>
+#include <catalog/pg_ts_config.h>
+#include <catalog/pg_ts_dict.h>
 #include <catalog/pg_type.h>
 #include <commands/defrem.h>
 #include <commands/extension.h>
 #include <executor/spi.h>
 #include <nodes/makefuncs.h>
+#include <storage/lmgr.h>
 #include <utils/builtins.h>
 #include <utils/guc.h>
 #include <utils/snapmgr.h>
@@ -43,8 +58,13 @@
 /*
  * Runs a query of this file, with nothing of the caller's on the search_path.
  * Returns the first column of its rows, in the current memory context.
+ *
+ * It reads with the latest snapshot: the statement acts on the catalog as it is
+ * now, which in a REPEATABLE READ transaction its own snapshot no longer shows.
+ * SPI takes the pushed snapshot only for a read-only query; for any other one it
+ * takes the transaction's.
  */
-static List *query(const char *sql, const char *arg) {
+static List *run(const char *sql, const char *arg, bool read_only) {
   MemoryContext caller = CurrentMemoryContext;
   Oid           types[1] = {TEXTOID};
   Datum         values[1];
@@ -53,12 +73,13 @@ static List *query(const char *sql, const char *arg) {
 
   (void)set_config_option("search_path", "pg_catalog, pg_temp", PGC_USERSET,
                           PGC_S_SESSION, GUC_ACTION_SAVE, true, 0, false);
-  PushActiveSnapshot(GetTransactionSnapshot());
+  PushActiveSnapshot(read_only ? GetLatestSnapshot()
+                               : GetTransactionSnapshot());
   if (SPI_connect() != SPI_OK_CONNECT) elog(ERROR, "SPI_connect failed");
 
   values[0] = arg != NULL ? CStringGetTextDatum(arg) : (Datum)0;
   if (SPI_execute_with_args(sql, arg != NULL ? 1 : 0, types, values, NULL,
-                            false, 0) < 0)
+                            read_only, 0) < 0)
     elog(ERROR, "SPI_execute failed: %s", sql);
 
   for (uint64 i = 0; SPI_tuptable != NULL && i < SPI_processed; i++) {
@@ -76,13 +97,62 @@ static List *query(const char *sql, const char *arg) {
   return result;
 }
 
+static List *query(const char *sql, const char *arg) {
+  return run(sql, arg, true);
+}
+
+/*
+ * Keeps others from creating, changing or moving an object of any kind that
+ * require_superusers_objects looks at, or a schema, until the transaction ends.
+ * No lock on a schema does that: creating a function, say, takes none. The mode
+ * conflicts with itself, so that of two statements that run scripts one waits
+ * for the other, rather than both deadlocking on the catalogs their scripts
+ * write.
+ */
+static void lock_object_catalogs(void) {
+  static const Oid catalogs[] = {
+      NamespaceRelationId,      RelationRelationId,
+      TypeRelationId,           ProcedureRelationId,
+      OperatorRelationId,       OperatorFamilyRelationId,
+      OperatorClassRelationId,  CollationRelationId,
+      ConversionRelationId,     TSConfigRelationId,
+      TSDictionaryRelationId,   StatisticExtRelationId,
+  };
+
+  for (size_t i = 0; i < lengthof(catalogs); i++)
+    LockRelationOid(catalogs[i], ShareRowExclusiveLock);
+}
+
+/*
+ * Keeps ALTER EXTENSION ... ADD and DROP, which take the same lock, off the
+ * extension until the transaction ends. Where there is none, none is created
+ * until then either: the statement must not come upon one that was not checked.
+ */
+static void lock_extension(const char *name) {
+  for (;;) {
+    Oid extension = get_extension_oid(name, true);
+
+    if (!OidIsValid(extension)) {
+      LockRelationOid(ExtensionRelationId, ShareRowExclusiveLock);
+      if (!OidIsValid(get_extension_oid(name, true))) return;
+      continue;
+    }
+    LockDatabaseObject(ExtensionRelationId, extension, 0, AccessExclusiveLock);
+    /* Another session can have dropped it while this one waited. */
+    if (get_extension_oid(name, true) == extension) return;
+    UnlockDatabaseObject(ExtensionRelationId, extension, 0,
+                         AccessExclusiveLock);
+  }
+}
+
 /* Makes the schema, in a database that does not have it yet. */
 static void ensure_schema(void) {
   if (OidIsValid(get_namespace_oid(ORIGIN_SCHEMA, true))) return;
 
   RUN_ELEVATED(NULL,
-               query("CREATE SCHEMA " ORIGIN_SCHEMA, NULL);
-               query("GRANT USAGE ON SCHEMA " ORIGIN_SCHEMA " TO PUBLIC", NULL));
+               run("CREATE SCHEMA " ORIGIN_SCHEMA, NULL, false);
+               run("GRANT USAGE ON SCHEMA " ORIGIN_SCHEMA " TO PUBLIC", NULL,
+                   false));
   CommandCounterIncrement();
 }
 
@@ -248,7 +318,7 @@ static void refuse_schema(const char *name, const char *schema) {
  * Pins the schema of CREATE EXTENSION, and returns the statement to run: a copy,
  * where the schema had to be added.
  */
-static PlannedStmt *prepare_create(PlannedStmt *pstmt) {
+static PlannedStmt *prepare_create(PlannedStmt *pstmt, bool elevate) {
   CreateExtensionStmt *stmt = (CreateExtensionStmt *)pstmt->utilityStmt;
   const char          *fixed;
   const char          *schema;
@@ -262,14 +332,23 @@ static PlannedStmt *prepare_create(PlannedStmt *pstmt) {
   foreach (lc, stmt->options) {
     DefElem *option = lfirst_node(DefElem, lc);
 
+    /* It would create, as the superuser, extensions that nothing checked. */
+    if (elevate && strcmp(option->defname, "cascade") == 0 &&
+        defGetBoolean(option))
+      ereport(ERROR,
+              (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+               errmsg("CREATE EXTENSION ... CASCADE is not allowed for \"%s\"",
+                      stmt->extname),
+               errhint("Create the extensions it requires first.")));
     if (strcmp(option->defname, "schema") != 0) continue;
     if (strcmp(defGetString(option), schema) != 0)
       refuse_schema(stmt->extname, schema);
     given = true;
   }
 
-  if (fixed == NULL) ensure_schema();
+  if (fixed == NULL && elevate) ensure_schema();
   namespace = get_namespace_oid(schema, false);
+  if (elevate) lock_object_catalogs();
   require_superusers_schema(namespace);
   require_superusers_objects(namespace);
   require_safe_dependencies(stmt->extname);
@@ -345,7 +424,7 @@ bool origin_handle_extension_stmt(Node *stmt, const utility_hook_args *args,
     if (create->if_not_exists &&
         OidIsValid(get_extension_oid(create->extname, true)))
       return false;
-    run.pstmt = prepare_create(args->pstmt);
+    run.pstmt = prepare_create(args->pstmt, elevate);
   } else if (IsA(stmt, AlterExtensionStmt) ||
              IsA(stmt, AlterObjectSchemaStmt)) {
     const char *name = (char *)linitial(names);
@@ -362,16 +441,26 @@ bool origin_handle_extension_stmt(Node *stmt, const utility_hook_args *args,
 
       if (strcmp(((AlterObjectSchemaStmt *)stmt)->newschema, ORIGIN_SCHEMA) != 0)
         refuse_schema(name, ORIGIN_SCHEMA);
-      ensure_schema();
+      if (elevate) ensure_schema();
       target = get_namespace_oid(ORIGIN_SCHEMA, false);
+      if (elevate) {
+        lock_extension(name);
+        lock_object_catalogs();
+      }
       require_superusers_members(name);
       require_superusers_schema(target);
       require_superusers_objects(target);
       require_safe_dependencies(name);
     } else {
-      List *schema = query(
-          "SELECT extnamespace FROM pg_extension WHERE extname = $1", name);
-      Oid current;
+      List *schema;
+      Oid   current;
+
+      if (elevate) {
+        lock_extension(name);
+        lock_object_catalogs();
+      }
+      schema = query("SELECT extnamespace FROM pg_extension WHERE extname = $1",
+                     name);
 
       /* Another session can have dropped it since it was looked up. */
       if (schema == NIL)
@@ -398,9 +487,12 @@ bool origin_handle_extension_stmt(Node *stmt, const utility_hook_args *args,
                     (char *)linitial(names)),
              errhint("Drop what depends on it first.")));
 
-  if (elevate && IsA(stmt, DropStmt))
+  if (elevate && IsA(stmt, DropStmt)) {
+    foreach (lc, names)
+      lock_extension((char *)lfirst(lc));
     foreach (lc, names)
       require_superusers_members((char *)lfirst(lc));
+  }
 
   if (elevate)
     RUN_ELEVATED(NULL, run_prev_utility_hook(&run));

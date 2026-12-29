@@ -145,12 +145,10 @@ fn superuser(c: &Container, sql: &str) -> String {
 #[ignore = "needs Docker and the built image"]
 fn the_admin_creates_every_allowlisted_extension() {
     let c = with_database();
-    let available = admin(&c, "SELECT name FROM pg_available_extensions");
+    // By name, so that postgis comes before those that require it.
+    let available = admin(&c, "SELECT name FROM pg_available_extensions ORDER BY name");
     for name in available.lines() {
-        admin(
-            &c,
-            &format!("CREATE EXTENSION IF NOT EXISTS \"{name}\" CASCADE"),
-        );
+        admin(&c, &format!("CREATE EXTENSION IF NOT EXISTS \"{name}\""));
     }
     let sorted = |names: &str| {
         names
@@ -690,6 +688,155 @@ fn an_extension_with_members_of_others_is_not_moved_updated_or_dropped() {
         PASSWORD_A,
         "DROP EXTENSION plpgsql",
         "must be owner",
+    );
+}
+
+/// A psql command that runs `sql` in a second session, as the superuser or the
+/// admin, while the session that reads it waits. Only from `superuser_sql`.
+fn meanwhile(user: &str, sql: &str) -> String {
+    let connection = match user {
+        "admin" => format!("PGPASSWORD='{PASSWORD_A}' PGHOST=127.0.0.1"),
+        _ => "PGHOST=/run/postgresql".to_owned(),
+    };
+    format!(
+        "\\! {connection} /usr/lib/postgresql/{}/bin/psql -X -q -U {user} -d appdb -c \"{sql}\"",
+        major()
+    )
+}
+
+/// Runs `script` in the admin's own session, started by the superuser's psql so
+/// that `meanwhile` can be either of the two.
+fn admin_session(c: &Container, script: &str) -> Output {
+    c.superuser_sql(&format!(
+        "\\c \"dbname=appdb user=admin host=127.0.0.1 password='{PASSWORD_A}'\"\n{script}"
+    ))
+}
+
+/// The admin's `sql` in a REPEATABLE READ transaction whose snapshot is older
+/// than what `other`, a `meanwhile` command, does: it must be refused with `why`.
+fn refused_after_the_snapshot(c: &Container, other: String, sql: &str, why: &str) {
+    let out = admin_session(
+        c,
+        &format!("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1;\n{other}\n{sql};"),
+    );
+    assert!(!out.ok, "{sql} ran");
+    assert!(out.stderr.contains(why), "{sql}: {}", out.stderr);
+}
+
+#[test]
+#[ignore = "needs Docker and the built image"]
+fn a_member_added_after_the_snapshot_is_seen() {
+    let c = with_database();
+    superuser(
+        &c,
+        "\\c appdb\n CREATE EXTENSION hstore SCHEMA public; \
+         UPDATE pg_extension SET extowner = 'admin'::regrole WHERE extname = 'hstore'",
+    );
+    admin(
+        &c,
+        "CREATE EXTENSION citext; \
+         CREATE FUNCTION public.mine() RETURNS int LANGUAGE sql RETURN 1",
+    );
+    refused_after_the_snapshot(
+        &c,
+        meanwhile("admin", "ALTER EXTENSION hstore ADD FUNCTION public.mine()"),
+        "ALTER EXTENSION hstore SET SCHEMA extensions",
+        "extension \"hstore\" has members that are not a superuser's",
+    );
+}
+
+#[test]
+#[ignore = "needs Docker and the built image"]
+fn an_object_put_into_the_schema_after_the_snapshot_is_seen() {
+    let c = with_database();
+    admin(&c, "CREATE EXTENSION citext");
+    refused_after_the_snapshot(
+        &c,
+        meanwhile(
+            "postgres",
+            "CREATE TABLE extensions.t (); ALTER TABLE extensions.t OWNER TO admin",
+        ),
+        "CREATE EXTENSION vector",
+        "schema \"extensions\" holds objects that are not a superuser's",
+    );
+}
+
+#[test]
+#[ignore = "needs Docker and the built image"]
+fn what_an_elevated_statement_checked_stays_locked_until_its_end() {
+    let c = with_database();
+    admin(
+        &c,
+        "CREATE EXTENSION vector; \
+         CREATE FUNCTION public.mine() RETURNS int LANGUAGE sql RETURN 1",
+    );
+    let blocked = |sql: &str, other: &str| {
+        let other = meanwhile("postgres", &format!("SET lock_timeout = '1s'; {other}"));
+        let out = admin_session(&c, &format!("BEGIN; {sql};\n{other}\nROLLBACK;"));
+        assert!(out.ok, "{sql}: {}", out.stderr);
+        assert!(out.stderr.contains("lock timeout"), "{sql}: {}", out.stderr);
+    };
+
+    blocked(
+        "ALTER EXTENSION vector UPDATE",
+        "ALTER EXTENSION vector ADD FUNCTION public.mine()",
+    );
+    for sql in ["CREATE EXTENSION citext", "ALTER EXTENSION vector UPDATE"] {
+        blocked(sql, "CREATE FUNCTION extensions.t() RETURNS int RETURN 1");
+    }
+
+    // Two such statements at once: the second waits, neither deadlocks.
+    let second = meanwhile("admin", "SET lock_timeout = '1s'; CREATE EXTENSION hstore");
+    let out = admin_session(
+        &c,
+        &format!("BEGIN; CREATE EXTENSION citext;\n{second}\nCOMMIT;"),
+    );
+    assert!(out.ok, "{}", out.stderr);
+    assert!(out.stderr.contains("lock timeout"), "{}", out.stderr);
+}
+
+#[test]
+#[ignore = "needs Docker and the built image"]
+fn the_admin_creates_no_extension_it_does_not_name() {
+    let c = with_database();
+    for name in ["postgis_raster", "vector"] {
+        refused(
+            &c,
+            "admin",
+            PASSWORD_A,
+            &format!("CREATE EXTENSION {name} CASCADE"),
+            "CREATE EXTENSION ... CASCADE is not allowed",
+        );
+    }
+    admin(
+        &c,
+        "CREATE EXTENSION postgis; CREATE EXTENSION postgis_raster",
+    );
+}
+
+#[test]
+#[ignore = "needs Docker and the built image"]
+fn only_the_admins_statements_make_the_extensions_schema() {
+    let c = with_database();
+    admin(
+        &c,
+        "CREATE DATABASE bare TEMPLATE template0; CREATE ROLE app LOGIN PASSWORD 'x'; \
+         GRANT CREATE ON DATABASE bare TO app",
+    );
+    refused_in(
+        &c,
+        "bare",
+        "app",
+        "x",
+        "CREATE EXTENSION citext",
+        "schema \"extensions\" does not exist",
+    );
+    assert_eq!(
+        superuser(
+            &c,
+            "\\c bare\n SELECT to_regnamespace('extensions') IS NULL"
+        ),
+        "t"
     );
 }
 
