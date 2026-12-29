@@ -589,15 +589,17 @@ superuser:
   database, the admin's own included: the admin can neither drop nor change it.
 
 **What is locked.** The admin's statements are checked against the catalog as it is at
-that moment, in a `REPEATABLE READ` transaction too, and what was checked stays locked
-until the statement's transaction ends:
+that moment, in a `REPEATABLE READ` transaction too, and against what transactions still
+open have written to it: such a statement is refused if it would be refused should one of
+them commit, or roll back. What was checked then stays locked until the statement's
+transaction ends:
 
 - for `ALTER EXTENSION ... UPDATE`, `... SET SCHEMA` and `DROP EXTENSION`, the
   extension: `ALTER EXTENSION ... ADD` and `... DROP` wait;
 - for `CREATE EXTENSION`, `ALTER EXTENSION ... UPDATE` and `... SET SCHEMA`, the
   system catalogs of schemas and of the objects in them: other sessions can read and
   write data, and wait to create, alter or drop an object in this database, temporary
-  tables included.
+  tables included. Autovacuum of those catalogs waits too.
 
 So don't leave a transaction with such a statement open.
 

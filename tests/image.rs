@@ -781,7 +781,11 @@ fn what_an_elevated_statement_checked_stays_locked_until_its_end() {
         "ALTER EXTENSION vector UPDATE",
         "ALTER EXTENSION vector ADD FUNCTION public.mine()",
     );
-    for sql in ["CREATE EXTENSION citext", "ALTER EXTENSION vector UPDATE"] {
+    for sql in [
+        "CREATE EXTENSION citext",
+        "ALTER EXTENSION vector UPDATE",
+        "ALTER EXTENSION vector SET SCHEMA extensions",
+    ] {
         blocked(sql, "CREATE FUNCTION extensions.t() RETURNS int RETURN 1");
     }
 
@@ -793,6 +797,55 @@ fn what_an_elevated_statement_checked_stays_locked_until_its_end() {
     );
     assert!(out.ok, "{}", out.stderr);
     assert!(out.stderr.contains("lock timeout"), "{}", out.stderr);
+}
+
+/// A catalog lock is released before its transaction ends: what a transaction
+/// that is still open has written must be checked, not waited for by the lock.
+#[test]
+#[ignore = "needs Docker and the built image"]
+fn what_an_open_transaction_has_written_is_checked() {
+    let c = with_database();
+    admin(&c, "CREATE EXTENSION citext");
+    superuser(
+        &c,
+        "\\c appdb\n CREATE SCHEMA required; CREATE EXTENSION postgis SCHEMA extensions; \
+         CREATE TABLE required.t (); ALTER TABLE required.t OWNER TO admin",
+    );
+    let refused_while = |open: &str, sql: &str, why: &str| {
+        let sql = meanwhile("admin", &format!("SET lock_timeout = '1s'; {sql}"));
+        let out = c.superuser_sql(&format!("\\c appdb\n BEGIN; {open};\n{sql}\nROLLBACK;"));
+        assert!(out.ok, "{open}: {}", out.stderr);
+        assert!(out.stderr.contains(why), "{open}: {}", out.stderr);
+    };
+
+    refused_while(
+        "CREATE TABLE extensions.t (); ALTER TABLE extensions.t OWNER TO admin",
+        "CREATE EXTENSION vector",
+        "schema \"extensions\" holds objects that are not a superuser's",
+    );
+    refused_while(
+        "GRANT CREATE ON SCHEMA extensions TO admin",
+        "CREATE EXTENSION vector",
+        "schema \"extensions\" is not the superuser's alone",
+    );
+    // postgis, which postgis_sfcgal requires, on its way to another schema.
+    refused_while(
+        "UPDATE pg_extension SET extnamespace = 'required'::regnamespace \
+         WHERE extname = 'postgis'",
+        "CREATE EXTENSION postgis_sfcgal",
+        "schema \"required\" holds objects that are not a superuser's",
+    );
+    refused_while(
+        "ALTER FUNCTION extensions.citext_hash(extensions.citext) OWNER TO admin",
+        "DROP EXTENSION citext",
+        "extension \"citext\" has members that are not a superuser's",
+    );
+    refused_while(
+        "CREATE EXTENSION hstore SCHEMA extensions",
+        "DROP EXTENSION IF EXISTS hstore",
+        "extension \"hstore\" is being created",
+    );
+    admin(&c, "CREATE EXTENSION vector; DROP EXTENSION citext");
 }
 
 #[test]

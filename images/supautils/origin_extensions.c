@@ -19,23 +19,30 @@
  *
  * Before an elevated statement is checked, what the checks look at is locked
  * until its transaction ends (lock_extension, lock_object_catalogs), and it
- * creates no extension but the one it names.
+ * creates no extension but the one it names. Those locks keep later changes
+ * out, not earlier ones of transactions still open: the checks read the
+ * catalogs with a dirty snapshot (dirty_rows), which shows those too.
  */
 #include "origin_extensions.h"
 
+#include <access/genam.h>
 #include <access/htup_details.h>
+#include <access/table.h>
 #include <access/xact.h>
+#include <catalog/dependency.h>
 #include <catalog/namespace.h>
 #include <catalog/pg_class.h>
 #include <catalog/pg_collation.h>
 #include <catalog/pg_conversion.h>
 #include <catalog/pg_database.h>
+#include <catalog/pg_depend.h>
 #include <catalog/pg_extension.h>
 #include <catalog/pg_namespace.h>
 #include <catalog/pg_opclass.h>
 #include <catalog/pg_operator.h>
 #include <catalog/pg_opfamily.h>
 #include <catalog/pg_proc.h>
+#include <catalog/pg_shdepend.h>
 #include <catalog/pg_statistic_ext.h>
 #include <catalog/pg_ts_config.h>
 #include <catalog/pg_ts_dict.h>
@@ -45,8 +52,11 @@
 #include <executor/spi.h>
 #include <nodes/makefuncs.h>
 #include <storage/lmgr.h>
+#include <utils/acl.h>
 #include <utils/builtins.h>
+#include <utils/fmgroids.h>
 #include <utils/guc.h>
+#include <utils/rel.h>
 #include <utils/snapmgr.h>
 #include <utils/syscache.h>
 
@@ -101,32 +111,86 @@ static List *query(const char *sql, const char *arg) {
   return run(sql, arg, true);
 }
 
+/* The catalogs of the objects in a schema that have an owner. */
+static const struct {
+  Oid        catalog;
+  AttrNumber namespace;
+  AttrNumber owner;
+} object_kinds[] = {
+    {RelationRelationId, Anum_pg_class_relnamespace, Anum_pg_class_relowner},
+    {ProcedureRelationId, Anum_pg_proc_pronamespace, Anum_pg_proc_proowner},
+    {TypeRelationId, Anum_pg_type_typnamespace, Anum_pg_type_typowner},
+    {OperatorRelationId, Anum_pg_operator_oprnamespace,
+     Anum_pg_operator_oprowner},
+    {OperatorClassRelationId, Anum_pg_opclass_opcnamespace,
+     Anum_pg_opclass_opcowner},
+    {OperatorFamilyRelationId, Anum_pg_opfamily_opfnamespace,
+     Anum_pg_opfamily_opfowner},
+    {CollationRelationId, Anum_pg_collation_collnamespace,
+     Anum_pg_collation_collowner},
+    {ConversionRelationId, Anum_pg_conversion_connamespace,
+     Anum_pg_conversion_conowner},
+    {TSConfigRelationId, Anum_pg_ts_config_cfgnamespace,
+     Anum_pg_ts_config_cfgowner},
+    {TSDictionaryRelationId, Anum_pg_ts_dict_dictnamespace,
+     Anum_pg_ts_dict_dictowner},
+    {StatisticExtRelationId, Anum_pg_statistic_ext_stxnamespace,
+     Anum_pg_statistic_ext_stxowner},
+};
+
 /*
- * Keeps others from creating, changing or moving an object of any kind that
- * require_superusers_objects looks at, or a schema, until the transaction ends.
- * No lock on a schema does that: creating a function, say, takes none. The mode
- * conflicts with itself, so that of two statements that run scripts one waits
- * for the other, rather than both deadlocking on the catalogs their scripts
- * write.
+ * Keeps others from writing to the catalogs of schemas and of object_kinds
+ * until the transaction ends. No lock on a schema keeps objects out of it:
+ * creating a function, say, takes none. A writer releases its lock on a catalog
+ * before its transaction ends, so this does not wait for those that already
+ * wrote: dirty_rows shows what they did. The mode conflicts with itself, so
+ * that of two statements that run scripts one waits for the other, rather than
+ * both deadlocking on the catalogs their scripts write.
  */
 static void lock_object_catalogs(void) {
-  static const Oid catalogs[] = {
-      NamespaceRelationId,      RelationRelationId,
-      TypeRelationId,           ProcedureRelationId,
-      OperatorRelationId,       OperatorFamilyRelationId,
-      OperatorClassRelationId,  CollationRelationId,
-      ConversionRelationId,     TSConfigRelationId,
-      TSDictionaryRelationId,   StatisticExtRelationId,
-  };
+  LockRelationOid(NamespaceRelationId, ShareRowExclusiveLock);
+  for (size_t i = 0; i < lengthof(object_kinds); i++)
+    LockRelationOid(object_kinds[i].catalog, ShareRowExclusiveLock);
+}
 
-  for (size_t i = 0; i < lengthof(catalogs); i++)
-    LockRelationOid(catalogs[i], ShareRowExclusiveLock);
+/*
+ * The rows of a catalog that match the keys, in every version that is or may
+ * yet become the current one: a dirty snapshot shows what open transactions
+ * inserted, and still shows what they deleted or replaced. A check that passes
+ * all of them holds however those transactions end.
+ */
+static List *dirty_rows(Oid catalog, Oid index, int nkeys, ScanKey keys,
+                        TupleDesc *desc) {
+  Relation     relation = table_open(catalog, AccessShareLock);
+  SnapshotData dirty;
+  SysScanDesc  scan;
+  HeapTuple    tuple;
+  List        *rows = NIL;
+
+  InitDirtySnapshot(dirty);
+  scan = systable_beginscan(relation, index, OidIsValid(index), &dirty, nkeys,
+                            keys);
+  while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+    rows = lappend(rows, heap_copytuple(tuple));
+  systable_endscan(scan);
+  if (desc != NULL) *desc = CreateTupleDescCopy(RelationGetDescr(relation));
+  table_close(relation, AccessShareLock);
+  return rows;
+}
+
+static List *extension_rows(const char *name) {
+  ScanKeyData key;
+
+  ScanKeyInit(&key, Anum_pg_extension_extname, BTEqualStrategyNumber, F_NAMEEQ,
+              CStringGetDatum(name));
+  return dirty_rows(ExtensionRelationId, ExtensionNameIndexId, 1, &key, NULL);
 }
 
 /*
  * Keeps ALTER EXTENSION ... ADD and DROP, which take the same lock, off the
  * extension until the transaction ends. Where there is none, none is created
- * until then either: the statement must not come upon one that was not checked.
+ * until then either, and one that an open transaction is creating is refused:
+ * the statement must not come upon one that was not checked.
  */
 static void lock_extension(const char *name) {
   for (;;) {
@@ -134,8 +198,13 @@ static void lock_extension(const char *name) {
 
     if (!OidIsValid(extension)) {
       LockRelationOid(ExtensionRelationId, ShareRowExclusiveLock);
-      if (!OidIsValid(get_extension_oid(name, true))) return;
-      continue;
+      if (OidIsValid(get_extension_oid(name, true))) continue;
+      if (extension_rows(name) != NIL)
+        ereport(ERROR,
+                (errcode(ERRCODE_OBJECT_IN_USE),
+                 errmsg("extension \"%s\" is being created", name),
+                 errhint("Try again once that transaction has ended.")));
+      return;
     }
     LockDatabaseObject(ExtensionRelationId, extension, 0, AccessExclusiveLock);
     /* Another session can have dropped it while this one waited. */
@@ -156,18 +225,14 @@ static void ensure_schema(void) {
   CommandCounterIncrement();
 }
 
-/* Refuses a schema that anyone but a superuser owns or can create in. */
-static void require_superusers_schema(Oid schema) {
-  HeapTuple tuple = SearchSysCache1(NAMESPACEOID, ObjectIdGetDatum(schema));
-  Datum     datum;
-  bool      isnull;
-  bool      safe;
+/* Whether a version of a pg_namespace row is the superuser's alone. */
+static bool is_superusers_alone(HeapTuple tuple, TupleDesc desc) {
+  Datum datum;
+  bool  isnull;
+  bool  safe;
 
-  if (!HeapTupleIsValid(tuple)) elog(ERROR, "schema %u does not exist", schema);
   safe = superuser_arg(((Form_pg_namespace)GETSTRUCT(tuple))->nspowner);
-
-  datum = SysCacheGetAttr(NAMESPACEOID, tuple, Anum_pg_namespace_nspacl,
-                          &isnull);
+  datum = heap_getattr(tuple, Anum_pg_namespace_nspacl, desc, &isnull);
   if (!isnull) {
 /* PostgreSQL's array macros mix signedness, which the build makes an error. */
 #pragma GCC diagnostic push
@@ -183,13 +248,40 @@ static void require_superusers_schema(Oid schema) {
         safe = false;
     }
   }
-  ReleaseSysCache(tuple);
+  return safe;
+}
+
+/*
+ * Refuses a schema that anyone but a superuser owns or can create in, or may
+ * once an open transaction commits, and one whose name is passing to another.
+ */
+static void require_superusers_schema(Oid schema) {
+  char     *name = get_namespace_name(schema);
+  TupleDesc desc;
+  List     *rows;
+  ListCell *lc;
+  bool      safe = true;
+
+  if (name == NULL) elog(ERROR, "schema %u does not exist", schema);
+
+  /* A long ACL is stored out of line, and read with a snapshot. */
+  PushActiveSnapshot(GetLatestSnapshot());
+  rows = dirty_rows(NamespaceRelationId, InvalidOid, 0, NULL, &desc);
+  foreach (lc, rows) {
+    HeapTuple         tuple = lfirst(lc);
+    Form_pg_namespace form = (Form_pg_namespace)GETSTRUCT(tuple);
+    bool              named = strcmp(NameStr(form->nspname), name) == 0;
+
+    if (form->oid != schema && !named) continue;
+    if (form->oid != schema || !is_superusers_alone(tuple, desc)) safe = false;
+  }
+  PopActiveSnapshot();
 
   if (!safe)
     ereport(ERROR,
             (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
              errmsg("schema \"%s\" is not the superuser's alone",
-                    get_namespace_name(schema)),
+                    name),
              errdetail("Extensions are installed and updated only in schemas "
                        "no one else can create objects in."),
              errhint("Rename or drop the schema, the extension's one is made "
@@ -202,22 +294,27 @@ static void require_superusers_schema(Oid schema) {
  * makes or moves one.
  */
 static void require_superusers_objects(Oid schema) {
-  if (query("SELECT 1 FROM ("
-            "SELECT relnamespace, relowner FROM pg_class "
-            "UNION ALL SELECT pronamespace, proowner FROM pg_proc "
-            "UNION ALL SELECT typnamespace, typowner FROM pg_type "
-            "UNION ALL SELECT oprnamespace, oprowner FROM pg_operator "
-            "UNION ALL SELECT opcnamespace, opcowner FROM pg_opclass "
-            "UNION ALL SELECT opfnamespace, opfowner FROM pg_opfamily "
-            "UNION ALL SELECT collnamespace, collowner FROM pg_collation "
-            "UNION ALL SELECT connamespace, conowner FROM pg_conversion "
-            "UNION ALL SELECT cfgnamespace, cfgowner FROM pg_ts_config "
-            "UNION ALL SELECT dictnamespace, dictowner FROM pg_ts_dict "
-            "UNION ALL SELECT stxnamespace, stxowner FROM pg_statistic_ext"
-            ") AS o (namespace, owner) "
-            "JOIN pg_roles r ON r.oid = o.owner "
-            "WHERE o.namespace = $1::oid AND NOT r.rolsuper LIMIT 1",
-            psprintf("%u", schema)) != NIL)
+  bool safe = true;
+
+  for (size_t i = 0; safe && i < lengthof(object_kinds); i++) {
+    ScanKeyData key;
+    TupleDesc   desc;
+    List       *rows;
+    ListCell   *lc;
+
+    ScanKeyInit(&key, object_kinds[i].namespace, BTEqualStrategyNumber,
+                F_OIDEQ, ObjectIdGetDatum(schema));
+    rows = dirty_rows(object_kinds[i].catalog, InvalidOid, 1, &key, &desc);
+    foreach (lc, rows) {
+      bool  isnull;
+      Datum owner =
+          heap_getattr(lfirst(lc), object_kinds[i].owner, desc, &isnull);
+
+      if (!superuser_arg(DatumGetObjectId(owner))) safe = false;
+    }
+  }
+
+  if (!safe)
     ereport(ERROR,
             (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
              errmsg("schema \"%s\" holds objects that are not a superuser's",
@@ -227,26 +324,64 @@ static void require_superusers_objects(Oid schema) {
 }
 
 /*
- * Refuses an extension with a member that is not a superuser's. pg_shdepend
- * names the owner of every object but the bootstrap superuser's.
+ * Whether an object of this database is, or may become, a role's that is not a
+ * superuser. pg_shdepend names the owner of every object but the bootstrap
+ * superuser's.
  */
+static bool has_other_owner(Oid class, Oid object) {
+  ScanKeyData keys[3];
+  List       *rows;
+  ListCell   *lc;
+
+  ScanKeyInit(&keys[0], Anum_pg_shdepend_dbid, BTEqualStrategyNumber, F_OIDEQ,
+              ObjectIdGetDatum(MyDatabaseId));
+  ScanKeyInit(&keys[1], Anum_pg_shdepend_classid, BTEqualStrategyNumber,
+              F_OIDEQ, ObjectIdGetDatum(class));
+  ScanKeyInit(&keys[2], Anum_pg_shdepend_objid, BTEqualStrategyNumber, F_OIDEQ,
+              ObjectIdGetDatum(object));
+  rows = dirty_rows(SharedDependRelationId, SharedDependDependerIndexId, 3,
+                    keys, NULL);
+  foreach (lc, rows) {
+    Form_pg_shdepend row = (Form_pg_shdepend)GETSTRUCT((HeapTuple)lfirst(lc));
+
+    if (row->deptype == SHARED_DEPENDENCY_OWNER && !superuser_arg(row->refobjid))
+      return true;
+  }
+  return false;
+}
+
+/* Refuses an extension with a member that is not a superuser's. */
 static void require_superusers_members(const char *name) {
-  if (query("SELECT 1 FROM pg_extension e "
-            "JOIN pg_depend d ON d.refclassid = 'pg_extension'::regclass "
-            "AND d.refobjid = e.oid AND d.deptype = 'e' "
-            "JOIN pg_shdepend s ON s.classid = d.classid "
-            "AND s.objid = d.objid AND s.deptype = 'o' "
-            "AND s.dbid = (SELECT oid FROM pg_database "
-            "WHERE datname = current_database()) "
-            "JOIN pg_roles r ON r.oid = s.refobjid "
-            "WHERE e.extname = $1 AND NOT r.rolsuper LIMIT 1",
-            name) != NIL)
-    ereport(ERROR,
-            (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
-             errmsg("extension \"%s\" has members that are not a superuser's",
-                    name),
-             errhint("Their owner can take them out with ALTER EXTENSION ... "
-                     "DROP.")));
+  List     *extensions = extension_rows(name);
+  ListCell *extension;
+
+  foreach (extension, extensions) {
+    ScanKeyData keys[2];
+    List       *members;
+    ListCell   *lc;
+
+    ScanKeyInit(&keys[0], Anum_pg_depend_refclassid, BTEqualStrategyNumber,
+                F_OIDEQ, ObjectIdGetDatum(ExtensionRelationId));
+    ScanKeyInit(
+        &keys[1], Anum_pg_depend_refobjid, BTEqualStrategyNumber, F_OIDEQ,
+        ObjectIdGetDatum(
+            ((Form_pg_extension)GETSTRUCT((HeapTuple)lfirst(extension)))->oid));
+    members = dirty_rows(DependRelationId, DependReferenceIndexId, 2, keys,
+                         NULL);
+    foreach (lc, members) {
+      Form_pg_depend member = (Form_pg_depend)GETSTRUCT((HeapTuple)lfirst(lc));
+
+      if (member->deptype == DEPENDENCY_EXTENSION &&
+          has_other_owner(member->classid, member->objid))
+        ereport(ERROR,
+                (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+                 errmsg("extension \"%s\" has members that are not a "
+                        "superuser's",
+                        name),
+                 errhint("Their owner can take them out with ALTER EXTENSION "
+                         "... DROP.")));
+    }
+  }
 }
 
 /* pg_temp is on a script's path: relations and types there are found by it. */
@@ -269,21 +404,33 @@ static void require_no_temporary_objects(void) {
              errhint("Run DISCARD TEMP, or use a new session.")));
 }
 
-/* The schemas of the installed extensions any version of `name` requires. */
-static void require_safe_dependencies(const char *name) {
-  List *schemas = query(
-      "SELECT e.extnamespace FROM pg_extension e WHERE e.extname IN "
-      "(SELECT unnest(v.requires) FROM pg_available_extension_versions v "
-      "WHERE v.name = $1)",
-      name);
+/*
+ * Checks the schema of an installed extension, and any it is moving to or from:
+ * each is, or may be, on a script's path.
+ */
+static void require_safe_extension_schema(const char *name) {
+  List     *rows = extension_rows(name);
   ListCell *lc;
 
-  foreach (lc, schemas) {
-    Oid schema = atooid((char *)lfirst(lc));
+  foreach (lc, rows) {
+    Oid schema = ((Form_pg_extension)GETSTRUCT((HeapTuple)lfirst(lc)))
+                     ->extnamespace;
 
     require_superusers_schema(schema);
     require_superusers_objects(schema);
   }
+}
+
+/* The schemas of the installed extensions any version of `name` requires. */
+static void require_safe_dependencies(const char *name) {
+  List *required = query(
+      "SELECT DISTINCT unnest(v.requires) "
+      "FROM pg_available_extension_versions v WHERE v.name = $1",
+      name);
+  ListCell *lc;
+
+  foreach (lc, required)
+    require_safe_extension_schema((char *)lfirst(lc));
 }
 
 /*
@@ -452,24 +599,16 @@ bool origin_handle_extension_stmt(Node *stmt, const utility_hook_args *args,
       require_superusers_objects(target);
       require_safe_dependencies(name);
     } else {
-      List *schema;
-      Oid   current;
-
       if (elevate) {
         lock_extension(name);
         lock_object_catalogs();
       }
-      schema = query("SELECT extnamespace FROM pg_extension WHERE extname = $1",
-                     name);
-
       /* Another session can have dropped it since it was looked up. */
-      if (schema == NIL)
+      if (!OidIsValid(get_extension_oid(name, true)))
         ereport(ERROR, (errcode(ERRCODE_UNDEFINED_OBJECT),
                         errmsg("extension \"%s\" does not exist", name)));
-      current = atooid((char *)linitial(schema));
       require_superusers_members(name);
-      require_superusers_schema(current);
-      require_superusers_objects(current);
+      require_safe_extension_schema(name);
       require_safe_dependencies(name);
       require_no_temporary_objects();
     }
