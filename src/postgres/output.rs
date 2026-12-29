@@ -24,8 +24,18 @@ const REFUSALS: &[&str] = &[
     "check of private key failed",
 ];
 
+/// How the messages begin with which PostgreSQL gives up on reaching a
+/// recovery target.
+const MISSED: &[&str] = &[
+    "recovery ended before configured recovery target was reached",
+    "WAL ends before end of online backup",
+    "requested recovery stop point is before consistent recovery point",
+    "requested timeline ",
+];
+
 pub struct Output {
     refused: Arc<AtomicBool>,
+    missed: Arc<AtomicBool>,
     /// Disconnected once the log has ended.
     ended: Receiver<()>,
 }
@@ -35,6 +45,8 @@ impl Output {
     pub fn forward(log: impl Read + Send + 'static, failed: Arc<AtomicU64>) -> Self {
         let refused = Arc::new(AtomicBool::new(false));
         let said = refused.clone();
+        let missed = Arc::new(AtomicBool::new(false));
+        let short = missed.clone();
         let (end, ended) = mpsc::channel::<()>();
         thread::spawn(move || {
             let _end = end;
@@ -47,8 +59,12 @@ impl Output {
                 .is_ok_and(|read| read > 0)
             {
                 logins.feed(&line);
-                if refuses_certificate(&String::from_utf8_lossy(&line)) {
+                let text = String::from_utf8_lossy(&line);
+                if refuses_certificate(&text) {
                     said.store(true, Ordering::SeqCst);
+                }
+                if gives_up(&text, MISSED) {
+                    short.store(true, Ordering::SeqCst);
                 }
                 // The log is read to its end also when it cannot be written:
                 // an engine must not wait for that.
@@ -56,12 +72,21 @@ impl Output {
                 line.clear();
             }
         });
-        Self { refused, ended }
+        Self {
+            refused,
+            missed,
+            ended,
+        }
     }
 
     /// Waits for what an exited engine has still to say.
     pub fn drain(&self) {
         let _ = self.ended.recv_timeout(DRAIN);
+    }
+
+    /// Whether the engine said that a recovery cannot reach its target.
+    pub fn target_missed(&self) -> bool {
+        self.missed.load(Ordering::SeqCst)
     }
 
     /// Whether the engine said that it cannot load the certificate or its key.
@@ -71,9 +96,14 @@ impl Output {
 }
 
 fn refuses_certificate(line: &str) -> bool {
+    gives_up(line, REFUSALS)
+}
+
+/// Whether the line is a `FATAL` whose message begins with one of `messages`.
+fn gives_up(line: &str, messages: &[&str]) -> bool {
     line.split_once("FATAL:").is_some_and(|(_, message)| {
         let message = message.trim_start();
-        REFUSALS.iter().any(|r| message.starts_with(r))
+        messages.iter().any(|m| message.starts_with(m))
     })
 }
 

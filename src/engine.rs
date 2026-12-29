@@ -102,8 +102,12 @@ pub struct BaseBackup {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoreTarget {
-    pub backup: String,
+    /// The restore's id, which is written down in what it makes.
+    pub id: String,
+    /// The point in time; `None` for the end of the base backup.
     pub until: Option<String>,
+    /// The administrator's name, when the service names one.
+    pub admin: Option<String>,
 }
 
 pub trait Engine {
@@ -146,9 +150,13 @@ pub trait Engine {
         store: &Store,
         deadline: &mut Deadline,
     ) -> std::result::Result<BaseBackup, Failure>;
-    fn restore(&mut self, _target: &RestoreTarget) -> Result<()> {
-        Err(Error::NotImplemented("restore"))
-    }
+    /// Recovers the fetched base backup to `target` and makes it the data
+    /// directory. Safe to repeat until it has.
+    fn restore(
+        &mut self,
+        target: &RestoreTarget,
+        deadline: &mut Deadline,
+    ) -> std::result::Result<(), Failure>;
     fn upgrade_major(&mut self) -> Result<()> {
         Err(Error::NotImplemented("upgrade_major"))
     }

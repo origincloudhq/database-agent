@@ -17,9 +17,10 @@ it runs next to customers' data: anyone can read what it does.
 
 The agent is built in parts. This is the first: the `Engine` interface, its PostgreSQL
 implementation (`initialize`, `start`, `stop`, `apply_parameters`, `set_admin_hash`,
-`status`, `set_certificate`, `serves_certificate`, `measure`, `backup`), continuous
-archiving of the log, the base backups the database service asks for, and the images for
-PostgreSQL 18 and 19. Restore is not there yet. The other methods of the interface are
+`status`, `set_certificate`, `serves_certificate`, `measure`, `backup`, `restore`), continuous
+archiving of the log, the base backups the database service asks for, the restore of a
+new database, and the images for
+PostgreSQL 18 and 19. The other methods of the interface are
 declared and answer "not implemented yet". The agent's client of the database service is
 there too; without a service configured, a configuration file and a few commands drive it.
 
@@ -276,6 +277,50 @@ The reports' `backups` hold each id's `state` (`waiting`, `running`, `complete` 
 `failed`), its times, `size_bytes` and, as a code, the `reason`. A change of a state is
 reported at once, at most every two seconds.
 
+### Restore
+
+A desired state's `restore` fills a new database from another database's location, the
+*source*: `from` (as `backup_location`), the base `backup` to start from, which the service
+chooses, `until`, a point in time, and `give_up_at`. Without `until` the database is as it
+was when the backup ended. The agent only reads and lists the source.
+
+- **Only a new database is restored:** on a volume without a data directory, of a database
+  whose own `log/` is empty. A volume with a cluster is started as it is, whatever
+  `restore` says.
+- **The log comes from** the source's `log/`. An `on_demand` backup restored without
+  `until` takes it from the backup's own prefix and needs nothing else.
+- **The steps.** The agent checks `backup.json` (engine and major version, `until` not
+  before `restorable_from`, room on the volume), fetches the backup into
+  `<major>/restore/` beside the data directory, and recovers it there with an engine that
+  listens on a local socket of its own, takes no network connection and archives nothing.
+  It runs with the settings the source's control file records (`max_connections` and the
+  like), without which the log cannot be replayed; the new database's parameters apply
+  afterwards. Then the source's configuration is gone, the password of the administrator is
+  removed (the source's never opens the new database; the service's is set once the engine
+  runs), the engine is stopped, and `<major>/restore/data` is *renamed* to the data
+  directory. Other roles keep the passwords they had in the source.
+- **A stop or kill at any point is made good by the next start.** Before the rename there is
+  no data directory. A completely fetched backup is kept for the same `id`, `backup` and
+  `until`, and so is a recovery the engine can go on with; anything else is fetched again.
+- **A point in time that cannot be reached** (before the backup ended, after the end of the
+  log, or behind a gap) is `target_unreachable`, never another point. The engine can stop
+  at a time only when a later transaction is in the log, which the source commits every
+  minute.
+- **A storage outage is not the end of the log.** Only a file WAL-G says is not there ends
+  it (exit status 74). Any other failure is tried again until `give_up_at`.
+
+The report's `restore` has the `id`, the `state` (`fetching`, `recovering`, `complete` or
+`failed`), `progress_at` and, as a code, the `reason`. Until the engine runs, the report's
+`state` is `starting` and its `health` `unavailable`. `complete` is reported once the
+engine takes writes, and after every start for as long as the desired state has this
+`restore`. When the data directory was made by another restore, or by none, `restore` is
+left out and the database is `degraded`. A `failed` restore leaves the database `stopped`:
+no engine is started and no empty database made in its place.
+
+A restore keeps the source's prepared transactions. If the new database's
+`max_prepared_transactions` is less than their number, the engine does not start until the
+parameter is raised.
+
 ### Measurements
 
 The report every 15 seconds says what was measured, as `measurements`, for the customer's
@@ -381,12 +426,12 @@ reproducible. It needs an `x86_64` CPU with AES, AVX2, ADX and BMI2 (most since 
 - **Network:** the engine listens on port 5432 of the host network; the agent talks to it
   over the local socket, and makes a TLS handshake with it over `127.0.0.1` to see which
   certificate it serves. Outgoing: the database service and the metadata service,
-  when configured, and WAL-G's connections to the backup location and, for its credentials,
-  to the metadata service.
+  when configured, and WAL-G's connections to the backup location, to the source's during a
+  restore, and, for its credentials, to the metadata service.
 - **The node's counters:** `/proc/stat`, `/proc/diskstats` and the data volume's
   `statvfs`, for the measurements.
 - **Processes:** the engine and its tools (`initdb`, `psql`, `pg_isready`, `pg_ctl`,
-  `postgres -C`), and `wal-g`.
+  `postgres -C`; `pg_controldata` during a restore), and `wal-g`.
 
 ## Running it
 
@@ -399,6 +444,7 @@ reproducible. It needs an `x86_64` CPU with AES, AVX2, ADX and BMI2 (most since 
 | `apply-parameters <file>` | Makes the JSON object in the file (`-` for stdin) the customer's parameters. Prints what was reloaded and what needs a restart. |
 | `set-admin-hash` | Reads a verifier from stdin and sets it. |
 | `archive-segment <file>` | The engine's `archive_command`: archives the file to the backup location, and does nothing without one. |
+| `restore-segment <file> <to>` | The `restore_command` of a [restore](#restore): fetches a file of the source's log. Exit status 1 says that the source has no such file. |
 
 With a database service configured, `apply-parameters` holds only until the next desired
 state is read.

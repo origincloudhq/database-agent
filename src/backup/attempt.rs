@@ -23,13 +23,22 @@ const SEGMENTS_PER_LOG: u64 = 0x100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Kind {
+pub(crate) enum Kind {
     Scheduled,
     OnDemand,
 }
 
 impl Kind {
-    fn prefix(self, id: &str) -> String {
+    /// The contract's name of a kind; `None` for one the agent does not know.
+    pub fn of(name: &str) -> Option<Self> {
+        match name {
+            "scheduled" => Some(Kind::Scheduled),
+            "on_demand" => Some(Kind::OnDemand),
+            _ => None,
+        }
+    }
+
+    pub fn prefix(self, id: &str) -> String {
         match self {
             Kind::Scheduled => format!("scheduled/{id}"),
             Kind::OnDemand => format!("on-demand/{id}"),
@@ -39,7 +48,7 @@ impl Kind {
 
 /// `backup.json`: a prefix without it holds no backup.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Record {
+pub(crate) struct Record {
     pub id: String,
     pub kind: Kind,
     pub engine: String,

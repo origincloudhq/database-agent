@@ -51,7 +51,7 @@ impl Location {
     }
 
     /// Whether it is one WAL-G can be given.
-    pub(super) fn is_usable(&self) -> bool {
+    pub(crate) fn is_usable(&self) -> bool {
         let plain = |text: &str, also: &[u8]| {
             !text.is_empty()
                 && text

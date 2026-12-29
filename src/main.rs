@@ -3,6 +3,7 @@ use origin_database_agent::backup;
 use origin_database_agent::config::{Config, ParamValue};
 use origin_database_agent::engine::Engine;
 use origin_database_agent::error::{Error, Result};
+use origin_database_agent::restore;
 use origin_database_agent::scram::ScramVerifier;
 use origin_database_agent::settings::Settings;
 use origin_database_agent::{log, privs, signals::Signals};
@@ -19,6 +20,7 @@ const USAGE: &str = "usage: origin-database-agent <command>
   apply-parameters <file>  make the JSON object in <file> (or - for stdin) the customer's parameters
   set-admin-hash           read the admin password's SCRAM-SHA-256 verifier from stdin and set it
   archive-segment <file>   archive a file of the log (the engine's archive_command)
+  restore-segment <file> <to>  fetch a file of the source's log (a restore's restore_command)
   version
 ";
 
@@ -31,7 +33,14 @@ fn main() -> ExitCode {
     }
     if !matches!(
         command,
-        Some("run" | "status" | "apply-parameters" | "set-admin-hash" | "archive-segment")
+        Some(
+            "run"
+                | "status"
+                | "apply-parameters"
+                | "set-admin-hash"
+                | "archive-segment"
+                | "restore-segment"
+        )
     ) {
         eprint!("{USAGE}");
         return ExitCode::from(2);
@@ -47,7 +56,11 @@ fn main() -> ExitCode {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
             log::info(&format!("error: {e}"));
-            ExitCode::FAILURE
+            match command {
+                // Never taken for the end of the log.
+                Some("restore-segment") => ExitCode::from(126),
+                _ => ExitCode::FAILURE,
+            }
         }
     }
 }
@@ -69,6 +82,24 @@ fn dispatch(args: &[String], signals: &Signals) -> Result<u8> {
             .get(1)
             .ok_or_else(|| Error::Invalid("archive-segment needs a file".into()))?;
         return Ok(u8::from(!backup::archive_segment(&settings, file)?));
+    }
+
+    if args[0] == "restore-segment" {
+        let [_, file, to] = args else {
+            return Err(Error::Invalid(
+                "restore-segment needs a file and a place".into(),
+            ));
+        };
+        // 1 says that there is no such file, which ends the log. An error says
+        // nothing of that: with more than 125 the engine gives up instead.
+        return Ok(match restore::restore_segment(&settings, file, to) {
+            Ok(true) => 0,
+            Ok(false) => 1,
+            Err(e) => {
+                log::info(&format!("error: {e}"));
+                126
+            }
+        });
     }
 
     let config = Config::load(&settings.config_path)?;

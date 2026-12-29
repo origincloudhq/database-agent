@@ -83,13 +83,9 @@ struct Job {
 
 impl Job {
     fn new(desired: &DesiredBackup) -> Self {
-        let kind = match desired.kind.as_str() {
-            "scheduled" => Some(Kind::Scheduled),
-            "on_demand" => Some(Kind::OnDemand),
-            _ => None,
-        }
-        // It becomes part of a prefix.
-        .filter(|_| is_an_id(&desired.id));
+        let kind = Kind::of(&desired.kind)
+            // It becomes part of a prefix.
+            .filter(|_| is_an_id(&desired.id));
         Job {
             id: desired.id.clone(),
             kind,
@@ -141,7 +137,7 @@ impl Job {
 }
 
 /// 1 to 64 letters, digits and hyphens.
-fn is_an_id(id: &str) -> bool {
+pub(crate) fn is_an_id(id: &str) -> bool {
     (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 

@@ -123,7 +123,7 @@ impl Archive {
         self.state().other_bucket
     }
 
-    pub(super) fn is_data_missing(&self) -> bool {
+    pub(crate) fn is_data_missing(&self) -> bool {
         self.state().data_missing
     }
 

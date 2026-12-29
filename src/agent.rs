@@ -16,6 +16,7 @@ use crate::log;
 use crate::measure::{Measurements, Sampler};
 use crate::postgres::PostgresEngine;
 use crate::proc;
+use crate::restore::{self, Restore, RestoreReport};
 use crate::scram::ScramVerifier;
 use crate::service::{self, Client, DesiredState, Details, Handle, Source, Timings};
 use crate::settings::Settings;
@@ -67,6 +68,7 @@ pub fn run(settings: &Settings, signals: &Signals) -> Result<i32> {
     let mut engine = select_engine(settings, &config, signals.stop_flag())?;
     let archive = Archive::open(settings, engine.wal_dir())?;
     let backups = Backups::new(archive.clone());
+    let restore = Restore::new(archive.clone(), engine.has_cluster(), engine.restored_by());
     let mut service = Service::start(
         settings,
         &config,
@@ -74,6 +76,7 @@ pub fn run(settings: &Settings, signals: &Signals) -> Result<i32> {
         engine.failed_logins(),
         archive.clone(),
         backups,
+        restore.clone(),
     )?;
     if service.is_some() && !config.parameters.is_empty() {
         log::info("the parameters come from the database service: the file's are not read");
@@ -118,10 +121,19 @@ fn run_engine(
         }
     }
 
-    if !engine.has_cluster()
-        && !is_new_database(settings, signals, config, engine, service, archive)?
-    {
-        return Ok(0);
+    if engine.has_cluster() {
+        // What a restore left behind after it had made the cluster.
+        engine.restore_dir().clear()?;
+    } else {
+        if !is_new_database(settings, signals, config, engine, service, archive)? {
+            return Ok(0);
+        }
+        // Only the database service asks for a restore.
+        if let Some(service) = service
+            && !restore_new_database(settings, signals, config, engine, service)?
+        {
+            return Ok(0);
+        }
     }
 
     let started = (|| -> Result<()> {
@@ -165,6 +177,9 @@ fn run_engine(
     match started {
         Ok(()) => {
             log::info("the engine runs");
+            if let Some(service) = service {
+                service.restore.started();
+            }
             backup::close_segments(
                 archive.clone(),
                 select_engine(settings, config, Arc::default())?,
@@ -274,6 +289,9 @@ fn is_new_database(
                         "whether the database has run before cannot be seen, it is tried again: {e}"
                     ));
                     archive.record(Some(e.reason));
+                    if let Some(service) = service {
+                        service.restore.waits_for_the_archive(e.reason);
+                    }
                 }
             }
         }
@@ -290,6 +308,35 @@ fn is_new_database(
             std::thread::sleep(Duration::from_millis(100));
         }
     }
+}
+
+/// Restores a new database, when the desired state asks for it. Returns `false`
+/// when the agent is asked to stop, which is also how the wait after a failed
+/// restore ends.
+fn restore_new_database(
+    settings: &Settings,
+    signals: &Signals,
+    config: &Config,
+    engine: &mut PostgresEngine,
+    service: &mut Service,
+) -> Result<bool> {
+    let restore = service.restore.clone();
+    // A restore that was begun is never followed by an empty database.
+    if restore.desired().is_none() && !engine.restore_dir().exists() {
+        return Ok(true);
+    }
+    let stopping = signals.stop_flag();
+    let context = restore::Context {
+        settings,
+        config,
+        restore: &restore,
+        stopping: &stopping,
+        poll: &mut || {
+            service.take_location();
+            reap_orphans();
+        },
+    };
+    restore::run(context, engine)
 }
 
 fn finish(engine: &mut PostgresEngine) -> Result<i32> {
@@ -310,6 +357,7 @@ struct Service {
     seen: u64,
     archive: Arc<Archive>,
     backups: Arc<Backups>,
+    restore: Arc<Restore>,
     /// Parameters the engine refused: not tried again until they change.
     refused: Option<Parameters>,
     /// The last desired state seen was for another version.
@@ -324,6 +372,7 @@ impl Service {
         failed_logins: Arc<AtomicU64>,
         archive: Arc<Archive>,
         backups: Arc<Backups>,
+        restore: Arc<Restore>,
     ) -> Result<Option<Self>> {
         let Some(service) = &config.service else {
             return Ok(None);
@@ -345,6 +394,7 @@ impl Service {
             sampler,
             archive: archive.clone(),
             backups: backups.clone(),
+            restore: restore.clone(),
         };
         let certificate = ServedCertificate::start(
             Client::new(service, REQUEST_TIMEOUT)?,
@@ -369,6 +419,7 @@ impl Service {
             seen: 0,
             archive,
             backups,
+            restore,
             refused: None,
             other_version: false,
         }))
@@ -390,8 +441,8 @@ impl Service {
             .is_some_and(|d| self.is_for_this_image(&d))
     }
 
-    /// Takes in the backup location and the backups of the last desired state
-    /// read, and leaves the rest of it for `apply`.
+    /// Takes in the backup location, the backups and the restore of the last
+    /// desired state read, and leaves the rest of it for `apply`.
     fn take_location(&mut self) {
         let mut seen = self.seen;
         if let Some(desired) = self.handle.newer_than(&mut seen)
@@ -399,6 +450,9 @@ impl Service {
         {
             self.archive.desire(desired.backup_location.as_ref());
             self.backups.desire(&desired.backups);
+            self.restore.desire(desired.restore.as_ref());
+            self.restore
+                .desire_admin(desired.admin.as_ref().map(|a| a.user.as_str()));
         }
     }
 
@@ -427,6 +481,7 @@ impl Service {
         }
         self.archive.desire(desired.backup_location.as_ref());
         self.backups.desire(&desired.backups);
+        self.restore.desire(desired.restore.as_ref());
         self.admin.desire(desired.admin.as_ref());
         let parameters = desired.parameter_texts();
         if self.refused.as_ref() == Some(&parameters) {
@@ -463,6 +518,7 @@ struct Observer {
     sampler: Sampler,
     archive: Arc<Archive>,
     backups: Arc<Backups>,
+    restore: Arc<Restore>,
 }
 
 impl Source for Observer {
@@ -474,6 +530,14 @@ impl Source for Observer {
         self.backups.report()
     }
 
+    fn restore(&mut self) -> Option<RestoreReport> {
+        self.restore.report()
+    }
+
+    fn restore_not_made(&mut self) -> bool {
+        self.restore.is_not_made()
+    }
+
     fn request_measurements(&mut self) {
         self.sampler.request();
     }
@@ -483,7 +547,9 @@ impl Source for Observer {
     }
 
     fn state(&mut self) -> RunState {
-        self.engine.run_state().unwrap_or(RunState::Stopped)
+        self.restore
+            .run_state()
+            .unwrap_or_else(|| self.engine.run_state().unwrap_or(RunState::Stopped))
     }
 
     fn details(&mut self) -> Details {
