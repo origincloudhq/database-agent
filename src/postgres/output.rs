@@ -24,9 +24,15 @@ const REFUSALS: &[&str] = &[
     "check of private key failed",
 ];
 
-/// How the messages begin with which PostgreSQL gives up on reaching a
-/// recovery target.
+/// How the messages begin with which PostgreSQL gives up on a recovery because
+/// its log does not reach far enough.
 const MISSED: &[&str] = &[
+    // A segment at the backup's start is missing, also when a recovery is
+    // gone on with.
+    "could not locate required checkpoint record",
+    "could not find redo location",
+    "could not locate a valid checkpoint record",
+    "WAL ends before consistent recovery point",
     "recovery ended before configured recovery target was reached",
     "WAL ends before end of online backup",
     "requested recovery stop point is before consistent recovery point",
@@ -99,17 +105,41 @@ fn refuses_certificate(line: &str) -> bool {
     gives_up(line, REFUSALS)
 }
 
-/// Whether the line is a `FATAL` whose message begins with one of `messages`.
+/// Whether the line is a `FATAL` or a `PANIC` whose message begins with one of
+/// `messages`.
 fn gives_up(line: &str, messages: &[&str]) -> bool {
-    line.split_once("FATAL:").is_some_and(|(_, message)| {
-        let message = message.trim_start();
-        messages.iter().any(|m| message.starts_with(m))
-    })
+    ["FATAL:", "PANIC:"]
+        .iter()
+        .find_map(|level| line.split_once(level))
+        .is_some_and(|(_, message)| {
+            let message = message.trim_start();
+            messages.iter().any(|m| message.starts_with(m))
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_log_that_does_not_reach_far_enough_is_recognised() {
+        let line = |message: &str| format!("2027-01-01 00:00:00.000 UTC [1] {message}\n");
+        for short in [
+            "FATAL:  could not locate required checkpoint record at 0/5000080",
+            "FATAL:  could not find redo location 0/5000028 referenced by checkpoint record at 0/6000080",
+            "PANIC:  could not locate a valid checkpoint record at 0/5000080",
+            "FATAL:  WAL ends before consistent recovery point",
+            "FATAL:  recovery ended before configured recovery target was reached",
+        ] {
+            assert!(gives_up(&line(short), MISSED), "{short}");
+        }
+        for other in [
+            "LOG:  invalid checkpoint record",
+            "FATAL:  could not map anonymous shared memory: Cannot allocate memory",
+        ] {
+            assert!(!gives_up(&line(other), MISSED), "{other}");
+        }
+    }
 
     #[test]
     fn only_a_certificate_or_key_that_cannot_be_loaded_is_a_refusal() {

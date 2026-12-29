@@ -315,7 +315,8 @@ The report's `restore` has the `id`, the `state` (`fetching`, `recovering`, `com
 engine takes writes, and after every start for as long as the desired state has this
 `restore`. When the data directory was made by another restore, or by none, `restore` is
 left out and the database is `degraded`. A `failed` restore leaves the database `stopped`:
-no engine is started and no empty database made in its place.
+no engine is started and no empty database made in its place. It stays `failed` for its
+`id`, also after a restart of the agent.
 
 A restore keeps the source's prepared transactions. If the new database's
 `max_prepared_transactions` is less than their number, the engine does not start until the

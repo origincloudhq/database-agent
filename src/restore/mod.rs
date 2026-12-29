@@ -13,8 +13,12 @@ pub use segment::restore_segment;
 
 use crate::backup::{Archive, Location, Reason};
 use crate::engine::RunState;
+use crate::files;
+use crate::log;
 use crate::time;
 use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
@@ -68,6 +72,15 @@ pub struct RestoreReport {
     pub reason: Option<Reason>,
 }
 
+/// The file on the volume that keeps a `failed` restore.
+const FAILED: &str = "restore-failed.json";
+
+#[derive(Serialize, Deserialize)]
+struct Failed {
+    id: String,
+    reason: Reason,
+}
+
 /// How far the restore of one id is, while there is no data directory.
 struct Progress {
     id: String,
@@ -107,15 +120,34 @@ impl State {
 
 pub struct Restore {
     archive: Arc<Archive>,
+    failed: PathBuf,
     state: Mutex<State>,
 }
 
 impl Restore {
     /// With whether there is a data directory, and the restore that made it.
-    pub fn new(archive: Arc<Archive>, has_data: bool, made_by: Option<String>) -> Arc<Self> {
+    /// What failed on the volume in `data_root` before stays failed.
+    pub fn new(
+        archive: Arc<Archive>,
+        data_root: &Path,
+        has_data: bool,
+        made_by: Option<String>,
+    ) -> Arc<Self> {
+        let failed = data_root.join(FAILED);
+        let progress = fs::read(&failed)
+            .ok()
+            .and_then(|text| serde_json::from_slice::<Failed>(&text).ok())
+            .map(|kept| Progress {
+                id: kept.id,
+                state: RestoreState::Failed,
+                progress_at: None,
+                reason: Some(kept.reason),
+            });
         Arc::new(Self {
             archive,
+            failed,
             state: Mutex::new(State {
+                progress,
                 has_data,
                 made_by,
                 ..State::default()
@@ -178,8 +210,18 @@ impl Restore {
         self.state().progress_of(id).reason
     }
 
-    /// For good: the service takes the first `failed` as final.
+    /// For good, also after a restart: the service takes the first `failed` as
+    /// final.
     fn fail(&self, id: &str, reason: Reason) {
+        // Kept before it is reported, and outside the lock that a report takes.
+        let kept = Failed {
+            id: id.to_owned(),
+            reason,
+        };
+        let text = serde_json::to_string(&kept).expect("plain data");
+        if let Err(e) = files::write_atomic(&self.failed, &text) {
+            log::info(&format!("that the restore failed cannot be kept: {e}"));
+        }
         let mut state = self.state();
         let progress = state.progress_of(id);
         progress.state = RestoreState::Failed;
@@ -267,16 +309,20 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
 
-    fn archive(name: &str) -> Arc<Archive> {
+    fn volume(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("odb-restore-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn restore_on(dir: &Path) -> Arc<Restore> {
         let settings = Settings {
             engine: "postgresql".into(),
             major: 18,
             bin_dir: PathBuf::new(),
-            data_root: dir.clone(),
-            run_dir: dir.clone(),
+            data_root: dir.to_owned(),
+            run_dir: dir.to_owned(),
             service_user: "postgres".into(),
             config_path: PathBuf::new(),
             stop_grace: Duration::from_secs(25),
@@ -284,7 +330,8 @@ mod tests {
             walg_timeout: Duration::from_secs(1),
             walg_segment_timeout: Duration::from_secs(1),
         };
-        Archive::open(&settings, dir.join("pg_wal")).unwrap()
+        let archive = Archive::open(&settings, dir.join("pg_wal")).unwrap();
+        Restore::new(archive, dir, false, None)
     }
 
     fn wanted(id: &str, give_up_at: &str) -> DesiredRestore {
@@ -310,7 +357,7 @@ mod tests {
 
     #[test]
     fn it_is_complete_only_for_the_data_it_made_and_once_the_engine_started() {
-        let restore = Restore::new(archive("made"), false, None);
+        let restore = restore_on(&volume("made"));
         assert_eq!(restore.report(), None);
         assert_eq!(restore.run_state(), None);
         restore.desire(Some(&wanted("a", "2099-01-01T00:00:00Z")));
@@ -328,7 +375,8 @@ mod tests {
 
     #[test]
     fn a_failure_is_final_for_its_id() {
-        let restore = Restore::new(archive("failed"), false, None);
+        let dir = volume("failed");
+        let restore = restore_on(&dir);
         restore.desire(Some(&wanted("a", "2099-01-01T00:00:00Z")));
         restore.waits_for_the_archive(Reason::StorageRefused);
         assert_eq!(
@@ -343,6 +391,11 @@ mod tests {
         restore.desire(Some(&wanted("a", "2099-01-01T00:00:00Z")));
         restore.waits_for_the_archive(Reason::Internal);
         assert_eq!(state(&restore), failed);
+        // Also for the agent that starts next.
+        let restore = restore_on(&dir);
+        restore.desire(Some(&wanted("a", "2099-01-01T00:00:00Z")));
+        assert_eq!(state(&restore), failed);
+        assert!(restore.has_failed("a"));
         restore.desire(Some(&wanted("new", "2099-01-01T00:00:00Z")));
         assert_eq!(state(&restore), Some((RestoreState::Fetching, None)));
     }

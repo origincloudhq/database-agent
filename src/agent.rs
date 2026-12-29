@@ -68,7 +68,12 @@ pub fn run(settings: &Settings, signals: &Signals) -> Result<i32> {
     let mut engine = select_engine(settings, &config, signals.stop_flag())?;
     let archive = Archive::open(settings, engine.wal_dir())?;
     let backups = Backups::new(archive.clone());
-    let restore = Restore::new(archive.clone(), engine.has_cluster(), engine.restored_by());
+    let restore = Restore::new(
+        archive.clone(),
+        &settings.data_root,
+        engine.has_cluster(),
+        engine.restored_by(),
+    );
     let mut service = Service::start(
         settings,
         &config,

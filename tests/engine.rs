@@ -2693,6 +2693,62 @@ fn a_storage_outage_during_a_recovery_is_not_the_end_of_the_log() {
 
 #[test]
 #[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn a_gap_in_the_log_is_never_passed_over() {
+    let mut source = Source::make();
+    let between = source.between.clone();
+    // Removes of the source's log what `gone` picks, by the segment's name and
+    // those of the backup's first and last.
+    let remove = |source: &Source, gone: &str| {
+        let removed = source.db.stub.python(
+            "import json, os, sys\n\
+             d = '/tmp/s3/' + sys.argv[1] + '/'\n\
+             r = json.load(open(d + 'scheduled%2Fdaily-1%2Fbackup.json'))\n\
+             first, last = r['log_from'], r['log_to']\n\
+             log = {n: n[len('log%2Fwal_005%2F'):][:24] for n in os.listdir(d)\n\
+             \x20   if n.startswith('log%2Fwal_005%2F') and '.history' not in n}\n\
+             gone = [n for n, s in log.items() if eval(sys.argv[2])]\n\
+             assert gone and len(gone) < len(log), (first, last, sorted(log))\n\
+             for n in gone: os.remove(d + n)",
+            &[BUCKET, gone],
+        );
+        assert!(removed.ok, "{}", removed.stderr);
+    };
+    let fails = |source: &mut Source| {
+        source.restore(&Wanted::of(DAILY, Some(&between)), &[]);
+        let failed = source.wait_restore("a gap", |r| r["state"] == "failed");
+        assert_eq!(
+            failed["reason"],
+            "target_unreachable",
+            "{}",
+            source.db.c.logs()
+        );
+        assert!(!source.has_data());
+        assert!(!source.listens());
+        source.db.c.stop();
+    };
+
+    // Behind the backup's end, with more of the log after it.
+    remove(&source, "int(s, 16) == int(last, 16) + 1");
+    fails(&mut source);
+
+    // At the backup's start, where the log expires first.
+    remove(&source, "s <= first");
+    source.target = "restored-start".to_owned();
+    fails(&mut source);
+
+    // Without `until` it is the backup that lacks its log, which is retried.
+    source.target = "restored-whole".to_owned();
+    source.restore(&Wanted::of(DAILY, None), &[]);
+    source.wait_restore("a missing log", |r| {
+        r["state"] == "recovering" && r["reason"] == "log_missing"
+    });
+    assert!(!source.has_data());
+    assert!(!source.listens());
+    source.db.assert_says_no_secret();
+}
+
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
 fn a_kill_at_any_step_of_a_restore_is_made_good_by_the_next_start() {
     let mut source = Source::make();
     let between = source.between.clone();
@@ -2774,6 +2830,21 @@ fn a_restore_that_cannot_be_made_fails_and_nothing_takes_its_place() {
     let failed = source.wait_restore("given up", |r| r["state"] == "failed");
     assert_eq!(failed["reason"], "storage_unreachable", "{failed}");
     source.db.stub.storage("");
+
+    // Failed for good: not tried again by the next start, although it could be
+    // made now and there is time for it.
+    source.db.c.stop();
+    wanted.give_up_at = NO_END.to_owned();
+    source.desire(&wanted);
+    let skip = source.db.stub.reports().len();
+    source.db.c.start();
+    source.db.stub.wait_report(
+        skip,
+        &[r#""state":"failed""#, r#""reason":"storage_unreachable""#],
+    );
+    std::thread::sleep(Duration::from_secs(5));
+    assert_eq!(source.report().unwrap()["state"], "failed");
+    assert!(!source.has_data());
 
     // A backup of another engine's version, and one that does not fit.
     for (field, value, reason) in [
