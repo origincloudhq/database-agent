@@ -11,8 +11,10 @@
 //!   engine inherits when it is started: every process of the engine holds it
 //!   for as long as it runs, and the kernel releases it when the last of them
 //!   ends. This holds across containers and PID namespaces, which the second
-//!   one cannot see into. When another process holds it, the agent removes
-//!   nothing and does not start an engine.
+//!   one cannot see into. When another process holds it, the agent waits
+//!   `LOCK_WAIT` for it, as the processes of an engine that was just killed
+//!   take a moment to end. If it is still held then, the agent removes nothing
+//!   and does not start an engine.
 //! - A scan of `/proc` for a `postgres` process that works in the data
 //!   directory, which catches an engine that started without the lock (one of
 //!   an older agent) in the agent's own namespace.
@@ -31,6 +33,9 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// The lock file of the socket, for the port every engine of the agent has.
 const SOCKET_LOCK: &str = ".s.PGSQL.5432.lock";
@@ -38,16 +43,42 @@ const SOCKET_LOCK: &str = ".s.PGSQL.5432.lock";
 /// The file in the data directory that carries the `flock`.
 const DATA_LOCK: &str = "origin-agent.lock";
 
+/// How long a held lock is waited for before it is taken for another
+/// container's.
+const LOCK_WAIT: Duration = Duration::from_secs(10);
+
 /// The agent's hold on a data directory: no other process holds it while this
 /// lives. An engine started with `inherit_into` keeps it after this is dropped.
 pub(super) struct DataLock {
     /// `None` when the data directory does not exist: there is nothing to hold.
     file: Option<File>,
+    /// Whether an engine was given the lock, which then has to outlive this.
+    inherited: bool,
+}
+
+impl Drop for DataLock {
+    fn drop(&mut self) {
+        // Closing alone is not enough: a program another thread is starting
+        // has a copy of the descriptor until it runs, and would keep the lock.
+        if let Some(file) = self.file.as_ref().filter(|_| !self.inherited) {
+            // SAFETY: the descriptor is open for as long as `file` is.
+            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+        }
+    }
 }
 
 impl DataLock {
-    /// Takes the lock on `data`, or fails when another process holds it.
-    pub(super) fn acquire(data: &Path) -> Result<Self> {
+    /// Takes the lock on `data`, or fails when another process still holds it
+    /// after `LOCK_WAIT`. `Error::Interrupted` when `stop` is set while waiting.
+    pub(super) fn acquire(data: &Path, stop: &AtomicBool) -> Result<Self> {
+        Self::acquire_within(data, LOCK_WAIT, stop)
+    }
+
+    fn acquire_within(data: &Path, wait: Duration, stop: &AtomicBool) -> Result<Self> {
+        let mut lock = Self {
+            file: None,
+            inherited: false,
+        };
         let path = data.join(DATA_LOCK);
         let file = match OpenOptions::new()
             .create(true)
@@ -57,13 +88,20 @@ impl DataLock {
             .open(&path)
         {
             Ok(file) => file,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Self { file: None }),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(lock),
             Err(e) => return Err(Error::io(format!("open {}", path.display()))(e)),
         };
+        let deadline = Instant::now() + wait;
         // SAFETY: the descriptor is open for as long as `file` is.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             let e = std::io::Error::last_os_error();
-            if e.kind() == ErrorKind::WouldBlock {
+            if e.kind() != ErrorKind::WouldBlock {
+                return Err(Error::io(format!("lock {}", path.display()))(e));
+            }
+            if stop.load(Ordering::SeqCst) {
+                return Err(Error::Interrupted);
+            }
+            if Instant::now() >= deadline {
                 let said = format!(
                     "{} is locked by another process: an engine may run on it, in another \
                      container. Its lock files are left as they are",
@@ -72,16 +110,18 @@ impl DataLock {
                 log::info(&said);
                 return Err(Error::Engine(said));
             }
-            return Err(Error::io(format!("lock {}", path.display()))(e));
+            thread::sleep(Duration::from_millis(50));
         }
-        Ok(Self { file: Some(file) })
+        lock.file = Some(file);
+        Ok(lock)
     }
 
     /// Makes `cmd`'s process, and so every process it starts, hold the lock.
-    pub(super) fn inherit_into(&self, cmd: &mut Command) {
+    pub(super) fn inherit_into(&mut self, cmd: &mut Command) {
         let Some(fd) = self.file.as_ref().map(AsRawFd::as_raw_fd) else {
             return;
         };
+        self.inherited = true;
         // SAFETY: only `fcntl`, which is async-signal-safe, runs between the
         // fork and the exec.
         unsafe {
@@ -119,8 +159,8 @@ impl DataLock {
 /// Removes the stale lock files of the engine on `data`, as `DataLock` does,
 /// while holding its lock. Fails, and removes nothing, when another process
 /// holds it.
-pub(super) fn clear_stale(data: &Path, socket_dir: &Path) -> Result<()> {
-    DataLock::acquire(data)?.clear_stale(data, socket_dir)
+pub(super) fn clear_stale(data: &Path, socket_dir: &Path, stop: &AtomicBool) -> Result<()> {
+    DataLock::acquire(data, stop)?.clear_stale(data, socket_dir)
 }
 
 /// Whether a process of the engine works in `data`: the postmaster, or one it
@@ -165,6 +205,8 @@ mod tests {
     use std::path::PathBuf;
     use std::process::{Child, Command, Stdio};
 
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+
     /// A data directory and a socket directory with their lock files, which
     /// name a live process that is no engine: this one.
     struct Locked {
@@ -195,16 +237,15 @@ mod tests {
 
         /// A process named `postgres` in `dir`, until its input is closed.
         fn engine_in(&self, dir: &str) -> Child {
-            Command::new(self.root.join("postgres"))
-                .args(["-c", "read line"])
-                .current_dir(self.root.join(dir))
-                .stdin(Stdio::piped())
-                .spawn()
-                .unwrap()
+            running(
+                Command::new(self.root.join("postgres"))
+                    .args(["-c", "echo up; read line"])
+                    .current_dir(self.root.join(dir)),
+            )
         }
 
         fn clear(&self) {
-            clear_stale(&self.root.join("data"), &self.root).unwrap();
+            clear_stale(&self.root.join("data"), &self.root, &RUNNING).unwrap();
         }
     }
 
@@ -219,33 +260,45 @@ mod tests {
         engine.wait().unwrap();
     }
 
-    /// A process that holds the data directory's lock, as an engine of
-    /// another container would, until its input is closed.
-    fn holder(locked: &Locked) -> Child {
-        let path = locked.root.join("data").join(DATA_LOCK);
-        let mut holder = Command::new("flock")
-            .arg("--exclusive")
-            .arg(&path)
-            .args(["sh", "-c", "echo held; read line"])
+    /// The child of `cmd`, once it has said something: a spawn may return
+    /// before the program is seen under its name.
+    fn running(cmd: &mut Command) -> Child {
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
         let mut said = String::new();
         std::io::BufRead::read_line(
-            &mut std::io::BufReader::new(holder.stdout.as_mut().unwrap()),
+            &mut std::io::BufReader::new(child.stdout.as_mut().unwrap()),
             &mut said,
         )
         .unwrap();
-        assert_eq!(said.trim(), "held");
-        holder
+        assert_eq!(said.trim(), "up");
+        child
+    }
+
+    /// A process that holds the data directory's lock, as an engine of
+    /// another container does, until its input is closed.
+    fn holder(locked: &Locked) -> Child {
+        let path = locked.root.join("data").join(DATA_LOCK);
+        running(Command::new("flock").arg("--exclusive").arg(&path).args([
+            "sh",
+            "-c",
+            "echo up; read line",
+        ]))
     }
 
     #[test]
     fn nothing_is_removed_while_another_process_holds_the_lock() {
         let locked = Locked::new("held");
         let holder = holder(&locked);
-        let kept = clear_stale(&locked.root.join("data"), &locked.root);
+        let data = locked.root.join("data");
+        let wait = Duration::from_millis(300);
+        let started = Instant::now();
+        let kept = DataLock::acquire_within(&data, wait, &RUNNING)
+            .and_then(|lock| lock.clear_stale(&data, &locked.root));
+        assert!(started.elapsed() >= wait);
         assert!(kept.is_err());
         for file in locked.files() {
             assert!(file.exists(), "{}", file.display());
@@ -259,19 +312,65 @@ mod tests {
     }
 
     #[test]
+    fn a_lock_that_is_released_within_the_wait_is_taken() {
+        let locked = Locked::new("released");
+        let holder = holder(&locked);
+        let data = locked.root.join("data");
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(200));
+                end(holder);
+            });
+            DataLock::acquire(&data, &RUNNING).map(drop).unwrap();
+        });
+    }
+
+    #[test]
+    fn a_stop_ends_the_wait_for_the_lock() {
+        let locked = Locked::new("stopped");
+        let holder = holder(&locked);
+        let stop = AtomicBool::new(true);
+        let waited = DataLock::acquire(&locked.root.join("data"), &stop);
+        end(holder);
+        assert!(matches!(waited, Err(Error::Interrupted)));
+    }
+
+    #[test]
+    fn a_program_another_thread_starts_does_not_keep_a_released_lock() {
+        let locked = Locked::new("spawning");
+        let data = locked.root.join("data");
+        let done = AtomicBool::new(false);
+        let refused = std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    while !done.load(Ordering::SeqCst) {
+                        Command::new("true").status().unwrap();
+                    }
+                });
+            }
+            let refused = (0..5000)
+                .filter(|_| DataLock::acquire_within(&data, Duration::ZERO, &RUNNING).is_err())
+                .count();
+            done.store(true, Ordering::SeqCst);
+            refused
+        });
+        assert_eq!(refused, 0);
+    }
+
+    #[test]
     fn an_engine_started_with_the_lock_keeps_it_when_the_agent_lets_go() {
         let locked = Locked::new("inherited");
         let data = locked.root.join("data");
-        let lock = DataLock::acquire(&data).unwrap();
-        assert!(DataLock::acquire(&data).is_err());
+        let mut lock = DataLock::acquire(&data, &RUNNING).unwrap();
+        assert!(DataLock::acquire_within(&data, Duration::ZERO, &RUNNING).is_err());
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", "read line"]).stdin(Stdio::piped());
         lock.inherit_into(&mut cmd);
         let engine = cmd.spawn().unwrap();
         drop(lock);
-        assert!(DataLock::acquire(&data).is_err());
+        assert!(DataLock::acquire_within(&data, Duration::ZERO, &RUNNING).is_err());
         end(engine);
-        assert!(DataLock::acquire(&data).is_ok());
+        assert!(DataLock::acquire(&data, &RUNNING).is_ok());
     }
 
     #[test]

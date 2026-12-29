@@ -682,7 +682,7 @@ impl PostgresEngine {
         // The archive command is the agent's, and reads the same settings.
         cmd.envs(self.settings.environment());
         // The engine's processes hold it as long as they run.
-        let lock = lockfile::DataLock::acquire(&self.data_dir())?;
+        let mut lock = lockfile::DataLock::acquire(&self.data_dir(), &self.interrupt)?;
         lock.clear_stale(&self.data_dir(), &self.settings.run_dir)?;
         lock.inherit_into(&mut cmd);
         backup::resume(&self.settings.run_dir)?;
@@ -839,7 +839,7 @@ impl Engine for PostgresEngine {
             }
             log::info("the cluster exists: it is not initialized again");
             // Before `pg_ctl` is asked whether the engine runs: it believes them.
-            lockfile::clear_stale(&data, &self.settings.run_dir)?;
+            lockfile::clear_stale(&data, &self.settings.run_dir, &self.interrupt)?;
         } else if data.exists() {
             // Not ours to remove: a cluster is renamed into place, so this was not made by an interrupted initialization.
             return Err(Error::Engine(format!(
