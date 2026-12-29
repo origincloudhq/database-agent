@@ -304,7 +304,7 @@ impl PostgresEngine {
         }
         remove_if_there(&data.join("standby.signal"))?;
         // The source's own, or what a recovery that was killed left.
-        lockfile::clear_stale(&data, &socket)?;
+        lockfile::clear_stale(&data, &socket, &self.interrupt)?;
 
         let mut settings: Vec<(&str, String)> = vec![
             ("listen_addresses", String::new()),
@@ -367,7 +367,7 @@ impl PostgresEngine {
         // The restore command is the agent's, and reads the same settings.
         cmd.envs(self.settings.environment());
         let data = self.restore_dir().data();
-        let lock = lockfile::DataLock::acquire(&data)?;
+        let mut lock = lockfile::DataLock::acquire(&data, &self.interrupt)?;
         lock.clear_stale(&data, &self.recovery_socket_dir())?;
         lock.inherit_into(&mut cmd);
         backup::resume(&self.settings.run_dir)?;
