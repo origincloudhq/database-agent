@@ -28,13 +28,14 @@ pub fn check(settings: &Settings, backup: &BackupConfig) -> Result<()> {
     run(settings, backup, cmd)
 }
 
-/// A failed call at the backup location. It holds nothing of WAL-G's text,
-/// which names the bucket.
+/// A failed call at the backup location.
 #[derive(Debug)]
 pub struct Failure {
     pub reason: Reason,
-    /// What the log says beside the reason. No text of WAL-G's or the engine's.
+    /// What the log says beside the reason. No text of the engine's.
     detail: String,
+    /// The end of WAL-G's error output, for the log alone; see `excerpt`.
+    said: Option<String>,
 }
 
 impl Failure {
@@ -42,13 +43,18 @@ impl Failure {
         Failure {
             reason,
             detail: detail.into(),
+            said: None,
         }
     }
 }
 
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} ({})", self.reason, self.detail)
+        write!(f, "{} ({})", self.reason, self.detail)?;
+        match &self.said {
+            Some(said) => write!(f, ", wal-g said: {said}"),
+            None => Ok(()),
+        }
     }
 }
 
@@ -210,7 +216,7 @@ impl<'a> Store<'a> {
             .arg(to);
         match proc::run_group(cmd, deadline) {
             Ok(Some(out)) if out.status.code() == Some(NO_SUCH_FILE) => Ok(false),
-            other => answered(other).map(|_| true),
+            other => answered(other, &self.location.bucket).map(|_| true),
         }
     }
 
@@ -331,11 +337,25 @@ const NOT_FOUND: &str = "there is no such object";
 
 /// Runs a call at the location and returns what it printed.
 fn call(cmd: Command, deadline: &mut dyn FnMut() -> Instant) -> std::result::Result<Said, Failure> {
-    answered(proc::run_group(cmd, deadline))
+    let bucket = bucket_of(&cmd);
+    answered(proc::run_group(cmd, deadline), &bucket)
+}
+
+/// The bucket `location_command` gave WAL-G.
+fn bucket_of(cmd: &Command) -> String {
+    cmd.get_envs()
+        .find(|(name, _)| *name == "WALG_S3_PREFIX")
+        .and_then(|(_, value)| value?.to_str()?.strip_prefix("s3://"))
+        .and_then(|prefix| prefix.split('/').next())
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// What a call's end says.
-fn answered(ended: Result<Option<proc::Output>>) -> std::result::Result<Said, Failure> {
+fn answered(
+    ended: Result<Option<proc::Output>>,
+    bucket: &str,
+) -> std::result::Result<Said, Failure> {
     match ended {
         Ok(Some(out)) if out.status.success() => Ok(Said {
             stdout: out.stdout,
@@ -344,10 +364,13 @@ fn answered(ended: Result<Option<proc::Output>>) -> std::result::Result<Said, Fa
         Ok(Some(out)) if out.stderr.contains("' not found in storage") => {
             Err(Failure::new(Reason::Internal, NOT_FOUND))
         }
-        Ok(Some(out)) => Err(Failure::new(
-            reason_of(&out.stderr),
-            format!("wal-g ended with {}", out.status),
-        )),
+        Ok(Some(out)) => Err(Failure {
+            said: excerpt(&out.stderr, bucket),
+            ..Failure::new(
+                reason_of(&out.stderr),
+                format!("wal-g ended with {}", out.status),
+            )
+        }),
         Ok(None) => Err(Failure::new(
             Reason::StorageUnreachable,
             "wal-g did not finish in time",
@@ -370,9 +393,69 @@ fn reason_of(stderr: &str) -> Reason {
         Reason::StorageRefused
     } else if says(&["request send failed", "StatusCode: 0", "StatusCode: 5"]) {
         Reason::StorageUnreachable
+    } else if says(&["whether there is an overwrite attempt"]) && says(&["unexpected EOF", "lz4:"])
+    {
+        // The object under the segment's name cannot be read back, so it is not
+        // the segment. A download cut off says the same, until the next try.
+        Reason::LogConflict
     } else {
         Reason::Internal
     }
+}
+
+/// How much of WAL-G's error output the log takes.
+const SAID_LINES: usize = 5;
+const SAID_CHARS: usize = 1000;
+
+/// The last lines of WAL-G's error output, on one line and bounded, without the
+/// bucket's name and without what looks like a credential. The agent gives
+/// WAL-G none, but WAL-G gets the instance's own and may quote a request.
+fn excerpt(stderr: &str, bucket: &str) -> Option<String> {
+    let mut lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .rev()
+        .take(SAID_LINES)
+        .collect();
+    lines.reverse();
+    let mut text = lines.join(" | ");
+    if !bucket.is_empty() {
+        text = text.replace(bucket, "<bucket>");
+    }
+    let text = without_credentials(&text);
+    // The end says the most.
+    let skip = text.chars().count().saturating_sub(SAID_CHARS);
+    (!text.is_empty()).then(|| text.chars().skip(skip).collect())
+}
+
+/// `text` with the word after one that names a credential replaced, and every
+/// word that carries one in a URL or a header.
+fn without_credentials(text: &str) -> String {
+    const NAMES: [&str; 7] = [
+        "accesskey",
+        "secret",
+        "token",
+        "password",
+        "signature",
+        "credential=",
+        "authorization",
+    ];
+    let mut hide_next = false;
+    text.split(' ')
+        .map(|word| {
+            let lower = word.to_ascii_lowercase().replace(['_', '-'], "");
+            let named = NAMES.iter().any(|name| lower.contains(name));
+            // `name: value` and `Bearer value` leave the value in a later word.
+            let value_follows = (named && word.ends_with([':', '=']))
+                || (hide_next && ["Bearer", "Basic", "AWS4-HMAC-SHA256"].contains(&word));
+            let carries = named && word.contains(['=', ':']) && !word.ends_with([':', '=']);
+            let hidden = carries || (hide_next && !value_follows);
+            hide_next = value_follows;
+            if hidden { ".." } else { word }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// WAL-G and nothing of the agent's environment.
@@ -512,6 +595,24 @@ mod tests {
     }
 
     #[test]
+    fn the_log_gets_the_end_of_what_walg_said_without_bucket_or_credentials() {
+        let stderr = format!(
+            "{}INFO: first\n\n\
+             ERROR: s3://my-bucket/log: GET https://s/my-bucket?X-Amz-Security-Token=abc123 failed\n\
+             ERROR: AWS_SECRET_ACCESS_KEY: hunter2 Authorization: AWS4-HMAC-SHA256 Credential=AKID/x, Signature=beef\n",
+            "INFO: noise\n".repeat(100)
+        );
+        let said = excerpt(&stderr, "my-bucket").unwrap();
+        assert!(said.contains("ERROR: s3://<bucket>/log: GET"), "{said}");
+        for secret in ["my-bucket", "abc123", "hunter2", "AKID", "beef"] {
+            assert!(!said.contains(secret), "{said}");
+        }
+        assert!(said.matches('|').count() < SAID_LINES, "{said}");
+        assert_eq!(excerpt(&"x".repeat(5000), "").unwrap().len(), SAID_CHARS);
+        assert_eq!(excerpt("\n", "b"), None);
+    }
+
+    #[test]
     fn a_failure_at_the_location_has_a_reason() {
         for (message, reason) in [
             (
@@ -531,6 +632,15 @@ mod tests {
                 Reason::StorageUnreachable,
             ),
             ("StatusCode: 503", Reason::StorageUnreachable),
+            (
+                "Couldn't check whether there is an overwrite attempt due to inner error: unexpected EOF",
+                Reason::LogConflict,
+            ),
+            (
+                "Couldn't check whether there is an overwrite attempt due to inner error: \
+                 StatusCode: 503",
+                Reason::StorageUnreachable,
+            ),
             ("lz4: bad magic number", Reason::Internal),
         ] {
             assert_eq!(reason_of(message), reason, "{message}");
