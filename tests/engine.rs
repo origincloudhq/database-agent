@@ -2035,6 +2035,7 @@ fn a_segment_is_never_overwritten_by_one_with_other_content() {
         .filter(|r| r.starts_with("PUT ") && r.contains(name.trim()))
         .count();
     assert_eq!(overwrote, 0);
+    assert!(c.logs().contains("contents differ"), "{}", c.logs());
     db.assert_says_no_secret();
 }
 
@@ -2469,6 +2470,43 @@ fn a_kill_at_any_step_of_a_backup_is_made_good_by_the_next_start() {
         db.wait_backup(&id, "complete");
         assert_eq!(db.taken(&format!("{id}/backup.json")), 1, "{step}");
     }
+
+    // Killed while a segment of the log is uploaded, before PostgreSQL records
+    // it as archived: the bucket holds all of it, or, where storage keeps an
+    // unfinished upload, a start of it.
+    for how in ["hang-after-put", "hang-half"] {
+        db.wait_archive("an archived log", all_archived);
+        let name = c
+            .superuser_sql("SELECT pg_walfile_name(pg_current_wal_insert_lsn())")
+            .stdout
+            .trim()
+            .to_owned();
+        let held = db.stub.held_uploads().len();
+        db.stub.storage(&format!("{how}:log/wal_005/{name}"));
+        assert!(
+            c.superuser_sql(&format!(
+                "CREATE TABLE \"{how}\" AS SELECT 1; SELECT pg_switch_wal()"
+            ))
+            .ok
+        );
+        db.wait_held(held);
+        c.kill();
+        db.stub.storage("");
+        c.start();
+        runs += 1;
+        c.wait_runs(runs);
+        db.wait_archive("the segment archived", all_archived);
+        // What is there whole is accepted; the start of it is uploaded anew.
+        let anew = usize::from(how == "hang-half");
+        assert_eq!(db.taken(&format!("log/wal_005/{name}")), anew, "{how}");
+        assert_eq!(
+            c.logs().contains(&format!("only a start of {name}")),
+            how == "hang-half",
+            "{}",
+            c.logs()
+        );
+    }
+    db.assert_says_no_secret();
 }
 
 #[test]

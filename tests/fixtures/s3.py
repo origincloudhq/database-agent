@@ -8,7 +8,9 @@
 # <text> and keeps nothing; `hang-put:<text>` holds such an upload until the mode
 # changes, prints `s3-hung <path>`, and then fails it.
 # `hang-after-put:<text>` does the same after it has kept the upload: the object
-# is there, and whoever sent it never hears so. `fail-get:<text>` answers
+# is there, and whoever sent it never hears so. `hang-half:<text>` keeps half of
+# the upload first, as storage that keeps an unfinished one would.
+# `fail-get:<text>` answers
 # 503 to reading an object whose path holds <text>.
 # Each request is printed as `s3 <method> <path> <status>`.
 import hashlib
@@ -119,11 +121,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # The SDK names the operation in the query.
         if set(query) - {"x-id"}:
             return self.error(501, "NotImplemented")
+        if mode().startswith("hang-half:") and self.held_half(bucket, key, body):
+            return
         if not self.dropped():
             self.keep(bucket, key, body)
         if self.held("hang-after-put"):
             return
         self.answer(200, headers=etag)
+
+    def held_half(self, bucket, key, body):
+        if mode().partition(":")[2] not in urllib.parse.unquote(self.path):
+            return False
+        self.keep(bucket, key, body[: len(body) // 2])
+        return self.held("hang-half")
 
     def keep(self, bucket, key, body):
         os.makedirs(os.path.join(ROOT, bucket), exist_ok=True)

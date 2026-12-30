@@ -59,8 +59,8 @@ impl fmt::Display for Failure {
 }
 
 /// Archives the segment or history file `file` under `log/`. One that is there
-/// with the same content counts as archived; one with other content is never
-/// overwritten.
+/// with the same content counts as archived; over another object WAL-G does not
+/// write, which is a `log_conflict`.
 pub fn push_segment(
     settings: &Settings,
     config: &Config,
@@ -70,6 +70,37 @@ pub fn push_segment(
 ) -> std::result::Result<(), Failure> {
     let mut cmd = log_command(settings, config, location);
     cmd.args(["wal-push", file]);
+    call(cmd, deadline).map(drop)
+}
+
+/// Uploads `file` under `log/` over what is there. Only for an object that
+/// holds nothing the upload does not.
+pub fn replace_segment(
+    settings: &Settings,
+    config: &Config,
+    location: &Location,
+    file: &str,
+    deadline: &mut dyn FnMut() -> Instant,
+) -> std::result::Result<(), Failure> {
+    let mut cmd = log_command(settings, config, location);
+    cmd.env("WALG_PREVENT_WAL_OVERWRITE", "false")
+        .args(["wal-push", file]);
+    call(cmd, deadline).map(drop)
+}
+
+/// Writes below the directory `to` what `push_segment` uploads for `file`,
+/// under the names it has in `log/`.
+pub fn write_segment(
+    settings: &Settings,
+    to: &Path,
+    file: &str,
+    deadline: &mut dyn FnMut() -> Instant,
+) -> std::result::Result<(), Failure> {
+    let mut cmd = bare_command(settings);
+    cmd.env("WALG_FILE_PREFIX", to)
+        .env("WALG_UPLOAD_CONCURRENCY", "1")
+        .env("TOTAL_BG_UPLOADED_LIMIT", "0")
+        .args(["wal-push", file]);
     call(cmd, deadline).map(drop)
 }
 
