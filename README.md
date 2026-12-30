@@ -351,8 +351,9 @@ deletes no object.
   reaches. A database of that name that is not the superuser's is left alone, and there is
   no mark.
 - **Under `log/`** of the bucket, as WAL-G names it. A segment that is there with the same
-  content counts as archived; one with other content is never overwritten
-  (`log_conflict`).
+  content counts as archived; one with other content, or one that cannot be read back, is
+  never overwritten (`log_conflict`). Where archiving or a backup fails, the agent's log
+  holds the end of WAL-G's error output, without the bucket's name and credentials.
 - **Failing storage never stops the engine** and holds up no commit and no report. One
   segment has 60 seconds (`ORIGIN_DB_WALG_SEGMENT_TIMEOUT_SECS`), then WAL-G is ended with
   everything it started. While the engine stops, pushes end in time for the stop. The engine

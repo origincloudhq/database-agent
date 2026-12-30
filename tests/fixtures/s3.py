@@ -1,12 +1,14 @@
 # A stand-in for object storage, over https: path-style PutObject, GetObject,
 # HeadObject, ListObjects, ListObjectsV2 and multipart uploads, and no delete,
-# ever. It takes only
+# ever. An upload cut off before its whole length keeps nothing. It takes only
 # requests signed with the instance's credentials (tests/fixtures/stub.py).
 #
 # What it does is in the file /tmp/s3-mode, when there is one: `refuse` answers
 # 403, `hang` does not answer. `drop:<text>` takes an upload whose path holds
 # <text> and keeps nothing; `hang-put:<text>` holds such an upload until the mode
-# changes, prints `s3-hung <path>`, and then fails it. `fail-get:<text>` answers
+# changes, prints `s3-hung <path>`, and then fails it.
+# `hang-after-put:<text>` does the same after it has kept the upload: the object
+# is there, and whoever sent it never hears so. `fail-get:<text>` answers
 # 503 to reading an object whose path holds <text>.
 # Each request is printed as `s3 <method> <path> <status>`.
 import hashlib
@@ -73,12 +75,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return True
         return False
 
-    def held(self):
+    def held(self, when="hang-put"):
         how, _, text = mode().partition(":")
-        if how != "hang-put" or text not in urllib.parse.unquote(self.path):
+        if how != when or text not in urllib.parse.unquote(self.path):
             return False
         print("s3-hung %s" % urllib.parse.unquote(self.path), flush=True)
-        while mode() == "hang-put:" + text:
+        while mode() == when + ":" + text:
             time.sleep(0.1)
         self.error(503, "SlowDown")
         return True
@@ -100,7 +102,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return bucket, key, urllib.parse.parse_qs(url.query, keep_blank_values=True)
 
     def do_PUT(self):
-        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        length = int(self.headers.get("Content-Length", 0))
+        body = self.rfile.read(length)
+        # The sender was killed: object storage keeps no part of an object.
+        if len(body) < length:
+            self.close_connection = True
+            return self.error(400, "IncompleteBody")
         if self.refused() or self.held():
             return
         bucket, key, query = self.target()
@@ -114,6 +121,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.error(501, "NotImplemented")
         if not self.dropped():
             self.keep(bucket, key, body)
+        if self.held("hang-after-put"):
+            return
         self.answer(200, headers=etag)
 
     def keep(self, bucket, key, body):

@@ -2038,6 +2038,91 @@ fn a_segment_is_never_overwritten_by_one_with_other_content() {
     db.assert_says_no_secret();
 }
 
+/// A kill after a segment's upload and before the engine notes it: the engine
+/// archives it again, and the one in the location counts.
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn a_segment_uploaded_and_not_noted_before_a_kill_counts_as_archived() {
+    let db = Reporting::start();
+    let c = &db.c;
+    db.next();
+    db.locate(STORAGE, BUCKET);
+    db.wait_archive("an archived log", all_archived);
+
+    db.stub.storage("hang-after-put:log/wal_005/");
+    assert!(
+        c.superuser_sql("CREATE TABLE t (i int); SELECT pg_switch_wal()")
+            .ok
+    );
+    db.wait_held(0);
+    let held = db.stub.held_uploads().remove(0);
+    let segment = held
+        .split("/wal_005/")
+        .nth(1)
+        .and_then(|object| object.split('.').next())
+        .expect("a segment's object");
+    let status = format!(
+        "/var/lib/postgresql/{}/data/pg_wal/archive_status/{segment}",
+        major()
+    );
+    let marked =
+        |mark: &str| docker(&["exec", &c.name, "test", "-e", &format!("{status}.{mark}")]).ok;
+    assert!(marked("ready"), "{}", c.logs());
+    c.kill();
+    db.stub.storage("");
+    let skip = db.stub.reports().len();
+    c.start();
+    c.wait_runs(2);
+    // A checkpoint may have removed the mark of an archived segment.
+    until("the segment is archived", c, || !marked("ready"));
+    db.stub.wait_report(skip, &[r#""backlog_bytes":0"#]);
+    db.wait_archive("an archived log", all_archived);
+    let uploads = db
+        .stub
+        .storage_requests()
+        .iter()
+        .filter(|r| r.starts_with("PUT ") && r.contains(segment) && r.ends_with(" 200"))
+        .count();
+    // The held upload was never answered with that: none followed it.
+    assert_eq!(uploads, 0);
+    db.assert_says_no_secret();
+}
+
+/// An object that is only a part of a segment is another content, which the log
+/// tells apart from the agent's own failures, and WAL-G's message says why.
+#[test]
+#[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
+fn a_segment_that_cannot_be_read_back_is_a_conflict() {
+    let db = Reporting::start();
+    let c = &db.c;
+    db.next();
+    db.locate(STORAGE, BUCKET);
+    db.wait_archive("an archived log", all_archived);
+
+    let name = c
+        .superuser_sql("SELECT pg_walfile_name(pg_current_wal_insert_lsn())")
+        .stdout;
+    let cut = db.stub.python(
+        "import os, sys\n\
+         d = '/tmp/s3/' + sys.argv[1] + '/'\n\
+         other = sorted(n for n in os.listdir(d) if n.startswith('log%2Fwal_005%2F'))[0]\n\
+         data = open(d + other, 'rb').read()\n\
+         open(d + 'log%2Fwal_005%2F' + sys.argv[2] + '.lz4', 'wb').write(data[:len(data) // 2])",
+        &[BUCKET, name.trim()],
+    );
+    assert!(cut.ok, "{}", cut.stderr);
+    assert!(
+        c.superuser_sql("CREATE TABLE t (i int); SELECT pg_switch_wal()")
+            .ok
+    );
+    db.wait_archive("a conflict", |a| {
+        a["reason"] == "log_conflict" && a["backlog_bytes"].as_u64() > Some(0)
+    });
+    assert!(c.logs().contains("wal-g said: "), "{}", c.logs());
+    assert!(c.logs().contains("unexpected EOF"), "{}", c.logs());
+    db.assert_says_no_secret();
+}
+
 #[test]
 #[ignore = "needs Docker and ORIGIN_DB_TEST_IMAGE"]
 fn a_database_whose_data_is_missing_gets_no_empty_one() {
