@@ -20,10 +20,11 @@ implementation (`initialize`, `start`, `stop`, `apply_parameters`, `set_admin_ha
 `status`, `set_certificate`, `serves_certificate`, `measure`, `backup`, `restore`), the
 client of the database service, [backups and restore](#backups-and-restore), the
 [restore test](#restore-test) that restores a backup only to check it, and the
-images for PostgreSQL 18 and 19. This is version 0.4.0. The other methods of the interface
-(`configure_replication`, `promote`, `rejoin`, `upgrade_major`) are declared and answer
-"not implemented yet". Without a service configured, a configuration file and a few
-commands drive the agent, and nothing is backed up.
+images for PostgreSQL 18 and 19. This is version 0.4.1; it fixes a bug of 0.4.0, where
+archiving the log could stay stuck after a kill while a segment was uploaded. The other
+methods of the interface (`configure_replication`, `promote`, `rejoin`, `upgrade_major`)
+are declared and answer "not implemented yet". Without a service configured, a
+configuration file and a few commands drive the agent, and nothing is backed up.
 
 ## What the agent does
 
