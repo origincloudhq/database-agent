@@ -88,7 +88,11 @@ pub fn archive_segment(settings: &Settings, file: &str) -> Result<bool> {
     // Only the metadata service's address is wanted of the configuration: an
     // unreadable one does not stop the archive.
     let config = Config::load(&settings.config_path).unwrap_or_default();
-    match walg::push_segment(settings, &config, &location, file, &mut deadline) {
+    let pushed =
+        walg::push_segment(settings, &config, &location, file, &mut deadline).or_else(|failure| {
+            replace_unfinished(settings, &config, &location, file, failure, &mut deadline)
+        });
+    match pushed {
         Ok(()) => {
             record(settings, None);
             Ok(true)
@@ -102,4 +106,48 @@ pub fn archive_segment(settings: &Settings, file: &str) -> Result<bool> {
             Ok(false)
         }
     }
+}
+
+/// What becomes of a push that another object of the file's name stands in the
+/// way of. One that is only a start of what the push would upload is replaced:
+/// an upload that did not finish leaves that, and nothing is lost with it. Any
+/// other is left, and so is one that cannot be told apart from it.
+fn replace_unfinished(
+    settings: &Settings,
+    config: &Config,
+    location: &Location,
+    file: &str,
+    failure: walg::Failure,
+    deadline: &mut dyn FnMut() -> Instant,
+) -> std::result::Result<(), walg::Failure> {
+    let Some(name) = Path::new(file).file_name().and_then(|name| name.to_str()) else {
+        return Err(failure);
+    };
+    let scratch = settings.run_dir.join("archive-compare");
+    // WAL-G does not write over a file, such as one a kill left.
+    let _ = fs::remove_dir_all(&scratch);
+    let unfinished = failure.reason == Reason::LogConflict && {
+        // As WAL-G names it with its default compression.
+        let object = format!("wal_005/{name}.lz4");
+        let held = scratch.join("held");
+        let ours = scratch.join(&object);
+        fs::create_dir_all(&scratch).is_ok()
+            && walg::Store::new(settings, config, location, "log")
+                .get(&object, &held, deadline)
+                .is_ok_and(|there| there)
+            && walg::write_segment(settings, &scratch, file, deadline).is_ok()
+            && starts_with(&ours, &held).unwrap_or(false)
+    };
+    let _ = fs::remove_dir_all(&scratch);
+    if !unfinished {
+        return Err(failure);
+    }
+    log::info(&format!(
+        "the archive holds only a start of {name}, as an upload that did not finish leaves: it is replaced"
+    ));
+    walg::replace_segment(settings, config, location, file, deadline)
+}
+
+fn starts_with(whole: &Path, start: &Path) -> std::io::Result<bool> {
+    Ok(fs::read(whole)?.starts_with(&fs::read(start)?))
 }
