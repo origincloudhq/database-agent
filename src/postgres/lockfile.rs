@@ -14,7 +14,8 @@
 //!   one cannot see into. When another process holds it, the agent waits
 //!   `LOCK_WAIT` for it, as the processes of an engine that was just killed
 //!   take a moment to end. If it is still held then, the agent removes nothing
-//!   and does not start an engine.
+//!   and does not start an engine. It says whether an engine of its own
+//!   container holds it, as far as the scan below tells.
 //! - A scan of `/proc` for a `postgres` process that works in the data
 //!   directory, which catches an engine that started without the lock (one of
 //!   an older agent) in the agent's own namespace.
@@ -43,8 +44,7 @@ const SOCKET_LOCK: &str = ".s.PGSQL.5432.lock";
 /// The file in the data directory that carries the `flock`.
 const DATA_LOCK: &str = "origin-agent.lock";
 
-/// How long a held lock is waited for before it is taken for another
-/// container's.
+/// How long a held lock is waited for before its holder is taken to stay.
 const LOCK_WAIT: Duration = Duration::from_secs(10);
 
 /// The agent's hold on a data directory: no other process holds it while this
@@ -102,9 +102,16 @@ impl DataLock {
                 return Err(Error::Interrupted);
             }
             if Instant::now() >= deadline {
+                // A scan that fails finds no engine: the lock is held either way.
+                let holder = match engine_runs_in(data) {
+                    Ok(Some(pid)) => format!(
+                        "an engine of its own still runs on it, process {pid}: stop that one"
+                    ),
+                    _ => "an engine may run on it, in another container".to_owned(),
+                };
                 let said = format!(
-                    "{} is locked by another process: an engine may run on it, in another \
-                     container. Its lock files are left as they are",
+                    "{} is locked by another process: {holder}. Its lock files are left as \
+                     they are",
                     data.display()
                 );
                 log::info(&said);
@@ -139,7 +146,8 @@ impl DataLock {
     /// `socket_dir`, unless a process of it still runs: then they are left to
     /// the engine, which refuses a second one on the data directory.
     pub(super) fn clear_stale(&self, data: &Path, socket_dir: &Path) -> Result<()> {
-        if engine_runs_in(data).map_err(Error::io("look for a running engine"))? {
+        let running = engine_runs_in(data).map_err(Error::io("look for a running engine"))?;
+        if running.is_some() {
             return Ok(());
         }
         for file in [data.join("postmaster.pid"), socket_dir.join(SOCKET_LOCK)] {
@@ -163,28 +171,37 @@ pub(super) fn clear_stale(data: &Path, socket_dir: &Path, stop: &AtomicBool) -> 
     DataLock::acquire(data, stop)?.clear_stale(data, socket_dir)
 }
 
-/// Whether a process of the engine works in `data`: the postmaster, or one it
-/// started, which may outlive it. All of them have it as their directory.
-fn engine_runs_in(data: &Path) -> std::io::Result<bool> {
+/// The process of the engine that works in `data`, if one does: the postmaster,
+/// or else one it started, which may outlive it. All of them have it as their
+/// directory.
+fn engine_runs_in(data: &Path) -> std::io::Result<Option<u32>> {
     let data = match fs::metadata(data) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         data => data?,
     };
+    // Each with its parent.
+    let mut found: Vec<(u32, u32)> = Vec::new();
     for entry in fs::read_dir("/proc")? {
         let process = entry?.path();
         // Not a process, or one that has ended since.
         let Ok(stat) = fs::read_to_string(process.join("stat")) else {
             continue;
         };
+        let Some((pid, state)) = stat.split_once(" (postgres) ") else {
+            continue;
+        };
         // One that has ended and waits to be reaped does nothing any more.
-        let live = stat
-            .split_once(" (postgres) ")
-            .is_some_and(|(_, state)| !state.starts_with(['Z', 'X']));
-        if !live {
+        if state.starts_with(['Z', 'X']) {
             continue;
         }
+        let parent = state.split(' ').nth(1);
+        let (Ok(pid), Some(Ok(parent))) = (pid.parse(), parent.map(str::parse)) else {
+            continue;
+        };
         match fs::metadata(process.join("cwd")) {
-            Ok(cwd) if (cwd.dev(), cwd.ino()) == (data.dev(), data.ino()) => return Ok(true),
+            Ok(cwd) if (cwd.dev(), cwd.ino()) == (data.dev(), data.ino()) => {
+                found.push((pid, parent));
+            }
             Ok(_) => {}
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             // Another user's engine cannot work in this one's data directory.
@@ -195,7 +212,11 @@ fn engine_runs_in(data: &Path) -> std::io::Result<bool> {
             }
         }
     }
-    Ok(false)
+    // The postmaster's parent is none of them.
+    let postmaster = found
+        .iter()
+        .find(|(_, parent)| found.iter().all(|(pid, _)| pid != parent));
+    Ok(postmaster.map(|(pid, _)| *pid))
 }
 
 #[cfg(test)]
@@ -299,7 +320,8 @@ mod tests {
         let kept = DataLock::acquire_within(&data, wait, &RUNNING)
             .and_then(|lock| lock.clear_stale(&data, &locked.root));
         assert!(started.elapsed() >= wait);
-        assert!(kept.is_err());
+        let said = kept.unwrap_err().to_string();
+        assert!(said.contains("in another container"), "{said}");
         for file in locked.files() {
             assert!(file.exists(), "{}", file.display());
         }
@@ -309,6 +331,32 @@ mod tests {
         for file in locked.files() {
             assert!(!file.exists(), "{}", file.display());
         }
+    }
+
+    #[test]
+    fn a_held_lock_with_an_engine_here_names_that_engine() {
+        let locked = Locked::new("own");
+        let holder = holder(&locked);
+        // The postmaster, and a process it started.
+        let postmaster = running(
+            Command::new(locked.root.join("postgres"))
+                .args([
+                    "-c",
+                    "exec 3<&0; \"$0\" -c 'read line' <&3 & echo up; read line",
+                ])
+                .arg(locked.root.join("postgres"))
+                .current_dir(locked.root.join("data")),
+        );
+        let refused = DataLock::acquire_within(&locked.root.join("data"), Duration::ZERO, &RUNNING);
+        let said = refused.map(drop).unwrap_err().to_string();
+        let expected = format!(
+            "an engine of its own still runs on it, process {}: stop that one",
+            postmaster.id()
+        );
+        assert!(said.contains(&expected), "{said}");
+        assert!(!said.contains("another container"), "{said}");
+        end(postmaster);
+        end(holder);
     }
 
     #[test]

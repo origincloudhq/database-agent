@@ -20,10 +20,11 @@
  * Before an elevated statement is checked, what the checks look at is locked
  * until its transaction ends (lock_extension, lock_object_catalogs), the
  * extensions its script relies on included, waiting only so long for each lock
- * (lock_for_script); and it creates no extension but the one it names. Those
- * locks keep later changes
- * out, not earlier ones of transactions still open: the checks read the
- * catalogs with a dirty snapshot (dirty_rows), which shows those too.
+ * (lock_for_script); and it creates no extension but the one it names. All take
+ * those locks in one order (lock_extensions), so that two of them do not
+ * deadlock on them. The locks keep later changes out, not earlier ones of
+ * transactions still open: the checks read the catalogs with a dirty snapshot
+ * (dirty_rows), which shows those too.
  */
 #include "origin_extensions.h"
 
@@ -449,7 +450,8 @@ static void require_safe_extension_schema(const char *name) {
 /* The extensions any version of `name` requires, installed or not. */
 static List *required_extensions(const char *name) {
   return query("SELECT DISTINCT unnest(v.requires) "
-               "FROM pg_available_extension_versions v WHERE v.name = $1",
+               "FROM pg_available_extension_versions v WHERE v.name = $1 "
+               "ORDER BY 1",
                name);
 }
 
@@ -499,12 +501,48 @@ static void rethrow_lock_wait(MemoryContext context) {
            errhint("Try again once that transaction has ended.")));
 }
 
+static int compare_names(const ListCell *a, const ListCell *b) {
+  return strcmp(lfirst(a), lfirst(b));
+}
+
+/*
+ * Locks the extensions of `names`, and the object catalogs where the statement
+ * runs a script (`script`) or also waits for pg_extension with an extension
+ * already locked. Every elevated statement takes these in one order:
+ *
+ * 1. the installed extensions, by name,
+ * 2. the object catalogs,
+ * 3. pg_extension, which stands in for one that is not installed.
+ *
+ * pg_extension is what a statement writes to once it holds its extensions and
+ * catalogs, so it comes after them. A statement with no extension locked has
+ * nothing to hold the catalogs for: one that is being created is refused without
+ * waiting for them.
+ */
+static void lock_extensions(List *names, bool script) {
+  List     *missing = NIL;
+  ListCell *lc;
+
+  list_sort(names, compare_names);
+  foreach (lc, names) {
+    if (OidIsValid(get_extension_oid(lfirst(lc), true)))
+      lock_extension(lfirst(lc));
+    else
+      missing = lappend(missing, lfirst(lc));
+  }
+  if (script ||
+      (missing != NIL && list_length(missing) < list_length(names)))
+    lock_object_catalogs();
+  foreach (lc, missing)
+    lock_extension(lfirst(lc));
+}
+
 /*
  * Locks what the checks of an elevated CREATE, UPDATE or SET SCHEMA look at:
- * the extension, if it is installed, those it requires, and the catalogs. The
- * extensions come first, as in DROP EXTENSION, which locks one and then writes
- * to the catalogs. Before that, where the statement needs it, the schema of the
- * extensions is made: that waits for a catalog too.
+ * the extension, if it is installed, those it requires, installed or not, and
+ * the catalogs. The extensions come first, as in DROP EXTENSION, which locks one
+ * and then writes to the catalogs. Before that, where the statement needs it, the
+ * schema of the extensions is made: that waits for a catalog too.
  */
 static void lock_for_script(const char *name, bool installed, bool schema) {
   MemoryContext context = CurrentMemoryContext;
@@ -512,15 +550,12 @@ static void lock_for_script(const char *name, bool installed, bool schema) {
 
   PG_TRY();
   {
-    ListCell *lc;
+    List *names;
 
     if (schema) ensure_schema();
-    if (installed) lock_extension(name);
-    foreach (lc, required_extensions(name)) {
-      /* One that is not installed, the script does not get to rely on. */
-      if (extension_rows(lfirst(lc)) != NIL) lock_extension(lfirst(lc));
-    }
-    lock_object_catalogs();
+    names = required_extensions(name);
+    if (installed) names = lappend(names, pstrdup(name));
+    lock_extensions(names, true);
   }
   PG_CATCH();
   {
@@ -556,8 +591,8 @@ static bool lock_for_drop(const DropStmt *drop, List *names) {
   nestlevel = begin_bounded_wait();
   PG_TRY();
   {
-    foreach (lc, names)
-      lock_extension(lfirst(lc));
+    /* A copy: sorting must not reorder the caller's. */
+    lock_extensions(list_copy(names), false);
   }
   PG_CATCH();
   {

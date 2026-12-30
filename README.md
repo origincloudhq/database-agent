@@ -35,8 +35,9 @@ commands drive the agent, and nothing is backed up.
   process's again in the next container. The agent removes them before it starts
   the engine, unless a process of the engine still works in the data directory.
   It also holds an exclusive `flock` on `origin-agent.lock` in the data directory,
-  which the engine's processes inherit: while another container's engine holds it,
-  the agent removes nothing and does not start an engine. It waits 10 seconds for
+  which the engine's processes inherit: while another engine holds it, the agent
+  removes nothing and does not start an engine, and says whether that engine runs
+  in its own container. It waits 10 seconds for
   the lock before it decides that, as the processes of an engine that was just
   killed take a moment to end. The kernel releases it
   when the last process of the engine ends. A file system that does not share
